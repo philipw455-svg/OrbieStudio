@@ -2,3 +2,6 @@ node_modules/
 dist/
 *.log
 .DS_Store
+# installers that sit at the top of the folder never go to GitHub
+/Orbie-Studio-*.exe
+/Orbie Studio Quick Guide.pdf

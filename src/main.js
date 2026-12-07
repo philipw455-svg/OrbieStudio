@@ -3,7 +3,7 @@
 // loops, hand-offs, git and the project files. The window only draws what this process tells it.
 'use strict';
 
-const { app, BrowserWindow, ipcMain, dialog, Notification, shell, clipboard, Menu } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, Notification, shell, clipboard, Menu, nativeImage, safeStorage } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -14,6 +14,14 @@ const pty = require('@lydell/node-pty');
 
 const IS_WIN = process.platform === 'win32';
 const PRESETS = require('./presets');
+const SKILLS = require('./skillpick');
+const { createReviews, kinds: reviewKinds, formats: reviewFormats } = require('./reviews');
+const { MODEL: imageModel, GEMINI_MODEL, generateImage, generateGeminiImage } = require('./review-images');
+const { createGamePlan, sections: planSections, shots: planShots, reviewers: planReviewers } = require('./game-plan');
+const reviews = createReviews(writeJSON);
+const gamePlan = createGamePlan(writeJSON, analyzeGameSection);
+const imageRequests = new Set();
+const reviewKeyLifetime = 30 * 24 * 60 * 60 * 1000;
 const createRemote = require('./remote');
 let remote = null;
 
@@ -97,6 +105,7 @@ function findTools() {
 /* ------------------------------------------------------------------ projects */
 
 const projects = new Map(); // key -> project
+const deletingProjects = new Set();
 
 function agentsDirFor(projectPath) {
   const n = norm(projectPath);
@@ -138,6 +147,7 @@ function openProject(projectPath) {
   projectPath = path.resolve(projectPath);
   if (!fs.existsSync(projectPath)) throw new Error('That folder no longer exists: ' + projectPath);
   const key = keyFor(projectPath);
+  if (deletingProjects.has(key)) throw new Error('This project folder is being deleted.');
   let p = projects.get(key);
   if (!p) {
     const found = agentsDirFor(projectPath);
@@ -170,12 +180,30 @@ function publicProject(p) {
   };
 }
 
-function applyPreset(key, presetId) {
+function projectPickerStart() {
+  const appRoot = app.getAppPath();
+  const localProjects = app.isPackaged
+    ? path.resolve(appRoot, '..', '..', '..', 'Projects')
+    : path.join(appRoot, 'Projects');
+  const candidates = [
+    localProjects,
+    settings.projectPickerFolder,
+    ...settings.recent.map(item => path.dirname(item.path)),
+    path.join(app.getPath('documents'), 'Dev'),
+    app.getPath('documents'),
+  ];
+  return candidates.find(candidate => {
+    if (!candidate) return false;
+    try { return fs.statSync(candidate).isDirectory(); } catch { return false; }
+  });
+}
+
+function applyPreset(key, presetId, engine) {
   const p = projects.get(key);
   if (!p) throw new Error('Project is not open.');
   const make = PRESETS.list.find(x => x.id === presetId);
   if (!make) throw new Error('Unknown preset.');
-  const team = make.build({ projectPath: p.path, projectName: p.name });
+  const team = make.build({ projectPath: p.path, projectName: p.name, engine });
   team.projectPath = p.path;
   p.team = team;
   writeJSON(projectFiles(p).team, team);
@@ -273,7 +301,12 @@ function quoteWinArg(a) {
 
 function buildClaudeArgs(p, a, c, opts) {
   const args = [];
-  if (!opts.resume && a.prompt) args.push(renderPrompt(a.prompt, p, a) + flowRules(p, a));
+  // Each agent gets only the game-dev skills its role and this game need, plus its playbook and its own learned skills.
+  let skills = null;
+  try { skills = SKILLS.prepare(p.path, p.agentsDir, a, PRESETS.detect(p.path).engine); } catch (e) { console.error('skills:', e.message); }
+  c.skills = skills ? skills.names.concat(skills.own) : [];
+  const skillRule = skills ? ` Your skills: start each new task by reading your playbook skill, then load the skill that fits. When you work out something reusable, save it as a new skill in ${path.join(skills.dir, 'skills')} (your playbook says how).` : '';
+  if (!opts.resume && a.prompt) args.push(renderPrompt(a.prompt, p, a) + flowRules(p, a) + skillRule);
   if (a.model) args.push('--model', a.model);
   if (a.permissionMode && a.permissionMode !== 'default') args.push('--permission-mode', a.permissionMode);
   // Status hooks + Orbie Studio tools come from a per-console settings + MCP file.
@@ -302,6 +335,8 @@ function buildClaudeArgs(p, a, c, opts) {
   args.push('--mcp-config', mcpFile);
   if (strict) args.push('--strict-mcp-config');
   args.push('--add-dir', p.agentsDir);
+  // The agent's own skill plugin; if it could not be written, the whole bundled set instead.
+  args.push('--plugin-dir', skills ? skills.dir : path.join(__dirname, 'skills', 'gamedev'));
   if (opts.resume && opts.sessionId) args.push('--resume', opts.sessionId);
   if (a.extraArgs) args.push(...splitArgs(a.extraArgs));
   return args;
@@ -320,6 +355,21 @@ function splitArgs(s) {
 }
 
 // Links that the owner drew on the Studio canvas become plain rules in the prompt of each agent.
+// The phases live in team.json; PHASES.md is the copy the agents and the owner read.
+function writePhases(p) {
+  const ph = Array.isArray(p.team.phases) ? p.team.phases : [];
+  const file = path.join(p.path, 'PHASES.md');
+  if (!ph.length) { if (fs.existsSync(file)) fs.writeFileSync(file, `# Phases of ${p.name}\n\nNo phases now. The lead decides the order of the work.\n`, 'utf8'); return; }
+  const who = (ids) => (ids || []).map(id => ((p.team.agents || []).find(a => a.id === id) || {}).name).filter(Boolean).join(', ') || 'the lead decides';
+  fs.writeFileSync(file, `# Phases of ${p.name}\n\nOne phase at a time. The lead asks the owner with ask_owner before the next phase starts.\n\n` +
+    ph.map((x, i) => `## Phase ${i + 1}: ${x.name}\n\n- Goal: ${x.goal || '-'}\n- Agents: ${who(x.agents)}\n- Done when: ${x.done || 'the owner approves'}\n`).join('\n'), 'utf8');
+}
+function phaseRule(p, a) {
+  const ph = Array.isArray(p.team.phases) ? p.team.phases : [];
+  if (!ph.length) return '';
+  const mine = ph.map((x, i) => (x.agents || []).includes(a.id) ? i + 1 : 0).filter(Boolean);
+  return ` The game is built in ${ph.length} phases (PHASES.md), one at a time; ${a.lead ? 'you track the current phase, wake only its agents, and ask the owner with ask_owner before the next phase starts.' : mine.length ? `you work in phase ${mine.join(', ')}; wait for the lead to start it.` : 'wait for the lead to give you work.'}`;
+}
 function flowRules(p, a) {
   const links = p.board && p.board.canvas && Array.isArray(p.board.canvas.links) ? p.board.canvas.links.slice(0, 40) : [];
   const name = (id) => { const x = (p.team.agents || []).find(y => y.id === id); return x ? String(x.name).replace(/[\r\n]+/g, ' ').slice(0, 60) : ''; };
@@ -334,7 +384,7 @@ function flowRules(p, a) {
       if (l.to === a.id) out.push(`You get work from ${name(l.from)}.`);
     }
   }
-  return out.length ? ' Flow rules from the Studio canvas: ' + out.join(' ') : '';
+  return (out.length ? ' Flow rules from the Studio canvas: ' + out.join(' ') : '') + phaseRule(p, a);
 }
 function renderPrompt(t, p, a) {
   const names = (p.team.agents || []).map(x => `${x.name} (${x.role || 'agent'})`).join(', ');
@@ -344,6 +394,7 @@ function renderPrompt(t, p, a) {
 }
 
 function startConsole(key, agentId, opts) {
+  if (deletingProjects.has(key)) throw new Error('This project folder is being deleted.');
   opts = opts || {};
   const p = projects.get(key);
   if (!p || !p.team) throw new Error('Open a project with a team first.');
@@ -396,7 +447,7 @@ function startConsole(key, agentId, opts) {
     setStatus(c, 'exited');
     addFeed(p, 'exit', `${a.name} stopped (exit code ${exitCode}).`);
   });
-  addFeed(p, 'start', `${a.name} started${opts.resume && c.sessionId ? ' and resumed its last conversation' : ''}.`);
+  addFeed(p, 'start', `${a.name} started${opts.resume && c.sessionId ? ' and resumed its last conversation' : ''}${c.skills && c.skills.length ? ` with ${c.skills.length} skills: ${c.skills.join(', ')}` : ''}.`);
   send('console:status', publicConsole(c));
   return publicConsole(c);
 }
@@ -537,6 +588,7 @@ function captureReply(c, body, tries) {
   p.replies.push(reply);
   if (p.replies.length > 200) p.replies.splice(0, p.replies.length - 200);
   try { fs.mkdirSync(path.dirname(projectFiles(p).replies), { recursive: true }); fs.appendFileSync(projectFiles(p).replies, JSON.stringify(reply) + '\n'); } catch (e) {}
+  try { reviews.reply(p, reply); } catch (e) { console.warn('Could not attach reply to review:', e.message); }
   send('console:reply', { key: p.key, reply });
   const first = text.replace(/[#*`>_]/g, '').replace(/\s+/g, ' ').trim();
   addFeed(p, 'reply', `${reply.agentName}: ${first.slice(0, 160)}${first.length > 160 ? '…' : ''}`, { replyId: reply.id });
@@ -865,8 +917,13 @@ function taskBoard(p, c, myName, a) {
 
 /* ------------------------------------------------------------------ suggest a team for a folder */
 
-function suggestTeam(key) {
+// With a request it is "Ask Orbie": the owner says in words how the team or its phases must change.
+function suggestTeam(key, request) {
   const p = projects.get(key);
+  const ask = String(request || '').trim().slice(0, 2000);
+  const old = (p.team && p.team.agents) || [];
+  // Long start prompts are cut so the whole prompt stays under the Windows command line limit.
+  const now = JSON.stringify(old.map(a => ({ id: a.id, name: a.name, role: a.role, command: a.command || 'claude', model: a.model, lead: !!a.lead, prompt: String(a.prompt || '').slice(0, 500) })));
   if (!claudePath) findTools();
   if (!claudePath) throw new Error('Claude Code is not installed on this PC.');
   const prompt = [
@@ -875,6 +932,12 @@ function suggestTeam(key) {
     'Rules: 2 to 6 agents. Always include one lead that plans, assigns and checks work (it never builds). Include a reviewer or QA agent that never checks its own work. Add specialists only when the project needs them (for example a Blender modeler only if there are custom 3D models).',
     'Models: claude-opus-5-5 for building and deciding, claude-sonnet-5-5 for routine work, claude-haiku-5-5 only for read-only scanning.',
     'MCP servers you may assign: roblox_studio (Roblox Studio), blender (Blender). Give an agent mcp: null to use the owner\'s usual servers, or a list of keys to limit it.',
+    ...(ask ? [
+      `The owner asks you to change the current team: "${ask.replace(/"/g, "'")}". Current team: ${now}. Change only what the request needs. Keep the id of each agent you keep; give a kept agent "prompt":"" to keep its current prompt.`,
+      'An agent may use "command":"codex" (OpenAI Codex CLI) instead of "claude"; then give it "model":"". Codex agents get no Orbie tools, so the lead sends them their work.',
+      `For a whole game, or phases without names, start from this plan and adapt it to the request: ${PRESETS.FULL_PHASES.map((x, i) => (i + 1) + '. ' + x.name).join('; ')}. "phases":[] removes the phases.`,
+      'If the owner asks for phases, add "phases":[{"name":"Story and art visuals","goal":"what the phase makes","agents":["ids of the agents who work in it"],"done":"the proof that ends the phase"}] in order, at most 30. Only the agents of the current phase work; the lead keeps the others waiting.',
+    ] : []),
     'Reply with only this, nothing before or after:',
     '<team>{"summary":"one sentence on what you found","agents":[{"name":"Supervisor","role":"short role","model":"claude-opus-5-5","mcp":[],"lead":true,"prompt":"start prompt for this agent, 2-4 sentences, says what it owns and to wait for the lead"}]}</team>',
   ].join(' ');
@@ -888,8 +951,11 @@ function suggestTeam(key) {
       const colors = PRESETS.COLORS;
       const used = new Set();
       const agents = (t.agents || []).slice(0, 8).map((a, i) => {
-        let id = slug(a.name); while (used.has(id)) id += '-2'; used.add(id);
-        return { id, name: String(a.name || 'Agent ' + (i + 1)), role: String(a.role || ''), color: colors[i % colors.length], command: 'claude', model: String(a.model || ''), permissionMode: 'default',
+        const was = old.find(o => o.id === a.id);
+        let id = was ? was.id : slug(a.name); while (used.has(id)) id += '-2'; used.add(id);
+        const cmd = a.command === 'codex' ? 'codex' : 'claude';
+        if (was) return Object.assign({}, was, { name: String(a.name || was.name), role: String(a.role || ''), command: cmd, model: cmd === 'codex' ? '' : String(a.model || ''), lead: !!a.lead, prompt: String(a.prompt || '') || was.prompt });
+        return { id, name: String(a.name || 'Agent ' + (i + 1)), role: String(a.role || ''), color: colors[i % colors.length], command: cmd, model: cmd === 'codex' ? '' : String(a.model || ''), permissionMode: 'default',
           mcp: Array.isArray(a.mcp) ? a.mcp.filter(k => ['roblox_studio', 'blender'].includes(k)) : null, autostart: true, lead: !!a.lead, prompt: String(a.prompt || '') };
       });
       if (!agents.length) return reject(new Error('The suggestion had no agents. Try again.'));
@@ -897,8 +963,49 @@ function suggestTeam(key) {
       const needs = new Set(agents.flatMap(a => a.mcp || []));
       const servers = {};
       for (const k of needs) servers[k] = PRESETS.MCP[k];
-      resolve({ summary: String(t.summary || ''), team: { name: 'Suggested team', projectName: p.name, mcpServers: Object.assign({}, (p.team && p.team.mcpServers) || {}, servers), agents } });
+      const ids = new Set(agents.map(a => a.id));
+      const cut = (v, n) => String(v || '').replace(/[\r\n]+/g, ' ').trim().slice(0, n);
+      // A plan phase the model kept by name gets its full goal and proof back when the model left them out.
+      const full = (x, k) => cut(x && x[k], k === 'done' ? 300 : 400) || ((PRESETS.FULL_PHASES.find(f => x && f.name === x.name) || {})[k] || '');
+      const phases = (Array.isArray(t.phases) ? t.phases : []).slice(0, 30).map(x => ({ name: cut(x && x.name, 120), goal: full(x, 'goal'), done: full(x, 'done'), agents: (Array.isArray(x && x.agents) ? x.agents : []).map(String).filter(i => ids.has(i)) })).filter(x => x.name);
+      const team = { name: ask ? ((p.team && p.team.name) || 'Team') : 'Suggested team', projectName: p.name, mcpServers: Object.assign({}, (p.team && p.team.mcpServers) || {}, servers), agents };
+      if (phases.length) team.phases = phases; else if (ask && !Array.isArray(t.phases) && p.team && p.team.phases) team.phases = p.team.phases;
+      resolve({ summary: String(t.summary || ''), team });
     });
+  });
+}
+
+function analyzeGameSection(project, prompt, reviewer) {
+  const openai = reviewer.provider === 'openai';
+  const name = openai ? 'Codex' : 'Claude Code';
+  if (!openai && !claudePath) findTools();
+  const executable = openai ? which('codex') : claudePath;
+  if (!executable) throw new Error(`Install and sign in to ${name} to use this Game plan reviewer. Make sure its command is on PATH.`);
+  const args = openai
+    ? ['exec', '--ignore-user-config', '--sandbox', 'read-only', '--ephemeral', '--skip-git-repo-check',
+      '--color', 'never', '--model', reviewer.model, '-c', 'approval_policy="never"',
+      '-c', `model_reasoning_effort="${reviewer.effort}"`, '-']
+    : ['-p', '--output-format', 'text', '--strict-mcp-config', '--add-dir', project.agentsDir,
+      ...(reviewer.model ? ['--model', reviewer.model] : []),
+      ...(reviewer.effort ? ['--effort', reviewer.effort] : []),
+      '--tools', 'Read,Glob,Grep', '--allowedTools', 'Read', 'Glob', 'Grep'];
+  return new Promise((resolve, reject) => {
+    const child = execFile(executable, args,
+      { cwd: project.path, windowsHide: true, timeout: 300000, maxBuffer: 2e6, env: { ...process.env, AGENT_DECK: '1' } },
+      (error, stdout, stderr) => {
+        if (error) {
+          const detail = String(stderr || stdout || error.message).trim().slice(-450);
+          reject(new Error(`${name} could not finish the review. ${detail}`));
+          return;
+        }
+        const result = /<section>([\s\S]*?)<\/section>/.exec(stdout);
+        const payload = (result?.[1] ?? stdout).trim();
+        const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(payload);
+        try { resolve(JSON.parse(fenced?.[1] ?? payload)); }
+        catch { reject(new Error(`${name} returned an unreadable review. Try reviewing this section again.`)); }
+      });
+    child.stdin.on('error', () => {}); // execFile reports a failed launch or premature exit.
+    child.stdin.end(prompt);
   });
 }
 
@@ -1377,24 +1484,26 @@ function watchFile(p, rel, binary) {
   const full = resolveFile(p, rel);
   const k = p.key + '|' + full;
   if (watchers.has(k)) return;
-  watchers.set(k, true);
-  fs.watchFile(full, { interval: 2000 }, () => {
+  const listener = () => {
     let text = '';
     if (!binary) { try { text = fs.readFileSync(full, 'utf8'); } catch (e) {} }
     send('file:changed', { key: p.key, rel, text, binary: !!binary });
-  });
+  };
+  fs.watchFile(full, { interval: 2000 }, listener);
+  watchers.set(k, { full, listener });
 }
 
 /* ------------------------------------------------------------------ window */
 
 // Window colors for each theme (the strip behind the minimize and close buttons on Windows).
 const THEME_BAR = {
+  observatory: { color: '#171629', symbolColor: '#efebff' },
   dark: { color: '#14110e', symbolColor: '#e9e4de' },
   light: { color: '#dde5ef', symbolColor: '#12151c' },
   aurora: { color: '#06130f', symbolColor: '#d7efe6' },
   midnight: { color: '#05060c', symbolColor: '#d6dcf5' },
 };
-function themeBar() { return Object.prototype.hasOwnProperty.call(THEME_BAR, settings.theme) ? THEME_BAR[settings.theme] : THEME_BAR.dark; }
+function themeBar() { return Object.prototype.hasOwnProperty.call(THEME_BAR, settings.theme) ? THEME_BAR[settings.theme] : THEME_BAR.observatory; }
 function applyThemeBar() {
   if (!win || win.isDestroyed()) return;
   try { win.setBackgroundColor(themeBar().color); } catch (e) {}
@@ -1507,6 +1616,7 @@ function intakeRel(slot) { return slot === 'mockup' ? 'mockup' : 'source/' + slo
 function intakeProject(key, slot) {
   const p = projects.get(key);
   if (!p) throw new Error('Open the game first.');
+  if (deletingProjects.has(key)) throw new Error('This project folder is being deleted.');
   if (slot !== undefined && !Object.prototype.hasOwnProperty.call(INTAKE, slot)) throw new Error('Unknown kind of file.');
   return p;
 }
@@ -1547,11 +1657,26 @@ async function intakePick(key, slot) {
 }
 function saveWorkflow(key, o) {
   const p = intakeProject(key);
+  const idea = typeof o?.idea === 'string' ? o.idea.trim().slice(0, 12000) : '';
   const clean = (s, n) => String(s === undefined || s === null ? '' : s).replace(/[\r\n]+/g, ' ').trim().slice(0, n);
   const rows = (Array.isArray(o && o.answers) ? o.answers : []).slice(0, 40).map((x, i) => `${i + 1}. **${clean(x && x.q, 200)}** ${clean(x && x.a, 600) || 'No answer.'}`);
+  const platform = clean(o && o.platform, 60), art = clean(o && o.art, 120);
+  // The budget answer is free text from the window ("Up to $100"): keep only a sane dollar number, 0 when unclear.
+  const cap = Math.min(100000, Math.max(0, parseFloat(clean(o && o.budget, 60).replace(/[^0-9.]/g, '')) || 0));
+  const how = /comfyui/i.test(art) ? 'ComfyUI runs on this PC: use its local API at http://127.0.0.1:8188. Ask the owner to start ComfyUI if it does not answer.'
+    : /openai/i.test(art) ? 'Use the OpenAI image API with the OPENAI_API_KEY environment variable. Never write the key into a file or a message.'
+    : /higgsfield/i.test(art) ? 'Use the Higgsfield connection in Claude Code. If it is missing, ask the owner to connect it.'
+    : 'Use this service as the owner describes it. Ask the owner with ask_owner if it is unclear.';
   const text = `# Workflow of ${p.name}\n\nThe owner answered this quiz on ${new Date().toISOString().slice(0, 10)}.\n` +
     'The Head Supervisor follows these answers and GAME_DIRECTION.md when it decides for the owner.\n\n## Fixed rules\n\n' +
-    '- Publishing always waits for the owner in person.\n- Spending money always waits for the owner in person. Paid picture credits count as spending money.\n- The game is a Roblox game. Leave out everything that does not fit Roblox.\n\n## Answers of the owner\n\n' + rows.join('\n') + '\n';
+    '- Publishing always waits for the owner in person.\n' +
+    (cap ? `- The team may spend up to $${cap} in all on art and paid tools for this game. Write every cost in SPEND.md (date, service, what, cost, running total). Before a cost that would pass $${cap}, ask the owner with ask_owner and wait. Any other spending waits for the owner in person.\n`
+      : '- Spending money always waits for the owner in person. Paid picture credits count as spending money. Free and local tools are fine.\n') +
+    (art ? `- The team makes the artwork (mockup, concept art, textures, icons, Steam store art) with ${art}. ${how} Every picture follows the art style and the art board in source/art, and QA checks it before it is used.\n`
+      : '- The owner makes the pictures. The team writes the picture prompts.\n') +
+    (platform ? `- The game is a ${platform} game. Leave out everything that does not fit ${platform}.` : '- The platform is not decided yet. The owner chooses it before the build starts.') +
+    (idea ? '\n\n## Game idea from the owner\n\n' + idea : '') +
+    '\n\n## Answers of the owner\n\n' + rows.join('\n') + '\n';
   fs.writeFileSync(path.join(p.path, 'WORKFLOW.md'), text, 'utf8');
   addFeed(p, 'team', 'Workflow saved to WORKFLOW.md.');
   return true;
@@ -1575,14 +1700,137 @@ function handle(name, fn) {
   });
 }
 
+function reviewRecipient(project, id, claudeOnly = false) {
+  const agent = project.team?.agents.find(a => a.id === id);
+  if (!agent || (claudeOnly && (agent.command || 'claude').trim() !== 'claude')) {
+    throw new Error(claudeOnly ? 'Choose a Claude Code agent for the build.' : 'Choose an agent from the project team.');
+  }
+  return agent;
+}
+
+function sendReview(project, id, message, claudeOnly) {
+  const agent = reviewRecipient(project, id, claudeOnly);
+  const console = consoles.get(project.key + ':' + agent.id);
+  if (!console?.pty) throw new Error(`Start ${agent.name} in Studio, then try again.`);
+  if (!sendText(console, message)) throw new Error(`Could not send to ${agent.name}.`);
+}
+
+function reviewKeyPath(project, provider = 'openai') {
+  const location = path.resolve(project.path);
+  const id = crypto.createHash('sha256').update(IS_WIN ? location.toLowerCase() : location).digest('hex');
+  return path.join(userDir(), 'project-api-keys', id + (provider === 'openai' ? '' : '-' + provider) + '.json');
+}
+
+function projectReviewKey(project, provider) {
+  const file = reviewKeyPath(project, provider);
+  const record = readJSON(file, null);
+  if (!record) return '';
+  if (!Number.isFinite(record.expiresAt) || Date.now() >= record.expiresAt) {
+    fs.rmSync(file, { force: true });
+    return '';
+  }
+  try {
+    return safeStorage.decryptString(Buffer.from(record.encrypted, 'base64'));
+  } catch {
+    return '';
+  }
+}
+
+function imageProvider(project) {
+  const settings = readJSON(reviewKeyPath(project, 'settings'), null);
+  return settings?.provider === 'gemini' ? 'gemini' : 'openai';
+}
+
+function reviewApiKey(project, provider) {
+  const env = provider === 'gemini' ? process.env.GEMINI_API_KEY : process.env.OPENAI_API_KEY;
+  return projectReviewKey(project, provider) || env?.trim();
+}
+
+async function renderReviewImage(project, options, provider = imageProvider(project)) {
+  if (TESTING && process.env.ORBIE_REVIEW_LIVE_TEST === '1') return require('./selftest').reviewImageFixture(options);
+  const request = { ...options, apiKey: reviewApiKey(project, provider) };
+  if (provider === 'openai') return generateImage(request);
+  const image = nativeImage.createFromBuffer(await generateGeminiImage(request));
+  if (image.isEmpty()) throw new Error('Gemini returned an unsupported image.');
+  return image.toPNG();
+}
+
+function verifyDeleteTarget(project) {
+  const folder = path.resolve(project.path);
+  const real = fs.realpathSync(folder);
+  if (norm(real) !== norm(folder) || !fs.lstatSync(folder).isDirectory()) {
+    throw new Error('Open the actual local project folder before deleting it.');
+  }
+  const protectedPaths = [path.parse(real).root, os.homedir(), userDir(), app.getAppPath(), settings.agentsRoot, settings.updateSource];
+  for (const other of projects.values()) {
+    if (other !== project) protectedPaths.push(other.path, other.agentsDir);
+  }
+  if (protectedPaths.filter(Boolean).some(candidate => within(real, candidate) || within(real, fs.existsSync(candidate) ? fs.realpathSync(candidate) : candidate))) {
+    throw new Error('This folder contains another open project or a protected application or user folder.');
+  }
+  return real;
+}
+
+async function deleteProjectFolder(key, recentPath) {
+  const recent = typeof recentPath === 'string' && settings.recent.find(item => norm(item.path) === norm(recentPath));
+  if (!key && !recent) throw new Error('This folder is no longer in Your games.');
+  key = key || keyFor(recent.path);
+  if (deletingProjects.has(key)) throw new Error('This project folder is being deleted.');
+  const project = projects.get(key) || (recent && { key, path: recent.path, name: recent.name });
+  if (!project) throw new Error('Open the game first.');
+  return gamePlan.exclusive(project, async () => {
+    const folder = verifyDeleteTarget(project);
+    if ([...imageRequests].some(request => JSON.parse(request)[0] === key)) throw new Error('Wait for the review image to finish before deleting this project.');
+    deletingProjects.add(key);
+    try {
+      const before = fs.statSync(folder);
+      const result = await dialog.showMessageBox(win, {
+        type: 'warning', title: 'Delete project folder?', message: `Delete ${project.name}?`,
+        detail: `${folder}\n\nThe entire folder and everything inside it will move to the Recycle Bin. Running Orbie agents for this project will stop.`,
+        buttons: ['Cancel', 'Delete folder'], defaultId: 0, cancelId: 0, noLink: true,
+      });
+      if (result.response !== 1) return null;
+      const live = [...consoles.values()].filter(console => console.projectKey === key && console.pty);
+      live.forEach(console => killConsole(console.id));
+      for (let attempt = 0; attempt < 40 && live.some(console => console.pty); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 100));
+      }
+      if (live.some(console => console.pty)) throw new Error('Some agents did not stop. Stop them in Studio and try again.');
+      const target = verifyDeleteTarget(project);
+      const after = fs.statSync(target);
+      if (after.dev !== before.dev || after.ino !== before.ino) throw new Error('The project folder changed during confirmation. Try again.');
+      await shell.trashItem(target);
+      projects.delete(key);
+      for (const [id, console] of consoles) if (console.projectKey === key) { consoles.delete(id); byToken.delete(console.token); }
+      for (const [watchKey, watch] of watchers) if (watchKey.startsWith(key + '|')) {
+        fs.unwatchFile(watch.full, watch.listener);
+        watchers.delete(watchKey);
+      }
+      settings.openTabs = settings.openTabs.filter(tab => norm(tab) !== norm(folder));
+      settings.recent = settings.recent.filter(item => norm(item.path) !== norm(folder));
+      delete settings.projectMap[norm(folder)];
+      saveSettings();
+      return { recent: settings.recent };
+    } finally {
+      deletingProjects.delete(key);
+    }
+  });
+}
+
 function wireIpc() {
   handle('app:init', () => {
     findTools();
     return { settings, updateSource: updateSource(), updateGithub: feed() ? feed().label : '', publisher: 'Cohesive', platform: process.platform, version: app.getVersion(), claudePath, gitPath, curlPath, presets: PRESETS.list.map(x => ({ id: x.id, name: x.name, blurb: x.blurb, count: x.count })) };
   });
   handle('project:pick', async () => {
-    const r = await dialog.showOpenDialog(win, { title: 'Choose a project folder', properties: ['openDirectory'] });
-    return r.canceled ? null : r.filePaths[0];
+    const r = await dialog.showOpenDialog(win, {
+      title: 'Choose a project folder', defaultPath: projectPickerStart(), properties: ['openDirectory', 'createDirectory'],
+    });
+    if (r.canceled || !r.filePaths.length) return null;
+    const folder = r.filePaths[0];
+    settings.projectPickerFolder = path.dirname(folder);
+    saveSettings();
+    return folder;
   });
   handle('updateSource:pick', async () => {
     const r = await dialog.showOpenDialog(win, { title: 'Choose the Orbie Studio update folder', defaultPath: updateSource() || app.getPath('home'), properties: ['openDirectory'] });
@@ -1605,7 +1853,17 @@ function wireIpc() {
     return within(p.path, f) ? path.relative(p.path, f) : f;
   });
   handle('project:open', (p) => openProject(p));
+  handle('project:delete-folder', (key) => deleteProjectFolder(key));
+  handle('project:delete-recent-folder', (recentPath) => deleteProjectFolder(null, recentPath));
+  handle('project:clear-recent', (recentPath) => {
+    settings.recent = typeof recentPath === 'string' ?
+      settings.recent.filter(item => norm(item.path) !== norm(recentPath)) : [];
+    saveSettings();
+    return settings.recent;
+  });
+  handle('project:self-clean', (key) => gamePlan.cleanUnusedArt(intakeProject(key), file => shell.trashItem(file)));
   handle('project:close', (key) => {
+    if (deletingProjects.has(key)) throw new Error('This project folder is being deleted.');
     const p = projects.get(key);
     if (!p) return true;
     for (const c of consoles.values()) if (c.projectKey === key && c.pty) { try { c.pty.kill(); } catch (e) {} }
@@ -1614,10 +1872,10 @@ function wireIpc() {
     projects.delete(key);
     return true;
   });
-  handle('project:preset', (key, id) => applyPreset(key, id));
+  handle('project:preset', (key, id, engine) => applyPreset(key, id, engine));
   handle('presets:for', (key) => { const p = projects.get(key); return PRESETS.forFolder(p ? p.path : ''); });
-  handle('team:save', (key, team) => { const p = projects.get(key); team.projectPath = p.path; p.team = team; writeJSON(projectFiles(p).team, team); addFeed(p, 'team', 'Team saved. Changes apply the next time each agent starts.'); return publicProject(p); });
-  handle('board:save', (key, board) => { const p = projects.get(key); if (!p) return false; p.board = board; writeJSON(projectFiles(p).board, board); return true; });
+  handle('team:save', (key, team) => { const p = projects.get(key); team.projectPath = p.path; p.team = team; writeJSON(projectFiles(p).team, team); writePhases(p); addFeed(p, 'team', 'Team saved. Changes apply the next time each agent starts.'); return publicProject(p); });
+  handle('board:save', (key, board) => { const p = projects.get(key); if (!p || deletingProjects.has(key)) return false; p.board = board; writeJSON(projectFiles(p).board, board); return true; });
   handle('loops:save', (key, loops) => { const p = projects.get(key); p.loops = loops.map(l => Object.assign({}, l, { nextAt: 0 })); saveLoops(p); return p.loops; });
   handle('console:start', (key, agentId, opts) => startConsole(key, agentId, opts));
   handle('console:kill', (id) => { killConsole(id); return true; });
@@ -1644,7 +1902,14 @@ function wireIpc() {
   handle('update:check', async () => { const u = await checkUpdate(); if (u.available) lastOffered = u.version; return u; });
   handle('update:installer', () => downloadInstaller());
   handle('update:apply', () => applyUpdate());
-  handle('team:suggest', (key) => suggestTeam(key));
+  handle('team:suggest', (key, request) => suggestTeam(key, request));
+  // A running agent gets its changed instructions typed in, so a team change applies without a restart.
+  handle('team:fullPlan', (key) => { const p = projects.get(key); if (!p || !p.team) throw new Error('The game has no team yet.'); p.team.phases = JSON.parse(JSON.stringify(PRESETS.FULL_PHASES)); writeJSON(projectFiles(p).team, p.team); writePhases(p); addFeed(p, 'team', `The team works in ${p.team.phases.length} phases (PHASES.md).`); return publicProject(p); });
+  handle('team:brief', (key, agentId) => {
+    const p = projects.get(key), a = p && p.team && p.team.agents.find(x => x.id === agentId), c = consoles.get(key + ':' + agentId);
+    if (!a || !c || !c.pty) return false;
+    return sendText(c, `[Team update from the owner] The team changed while you were running. From now on these instructions replace your start instructions: ${renderPrompt(a.prompt || '', p, a)}${flowRules(p, a)}`);
+  });
   handle('suggest:edits', (key, o) => suggestEdits(key, o));
   handle('markup:send', (key, o) => sendMarkup(key, o));
   handle('usage', (key, days) => usageReport(key, days));
@@ -1696,6 +1961,116 @@ function wireIpc() {
   handle('intake:add', (key, slot, files) => intakeAdd(key, slot, files));
   handle('intake:pick', (key, slot) => intakePick(key, slot));
   handle('workflow:save', (key, o) => saveWorkflow(key, o));
+  handle('game-plan:load', (key) => ({
+    state: gamePlan.load(intakeProject(key)),
+    sections: planSections.map(section => section.name),
+    shots: planShots,
+    reviewers: planReviewers,
+  }));
+  handle('game-plan:reviewer', (key, o) => gamePlan.setReviewer(intakeProject(key), o));
+  handle('game-plan:review', (key, o) => gamePlan.review(intakeProject(key), o));
+  handle('game-plan:approve', (key, o) => gamePlan.approve(intakeProject(key), o));
+  handle('game-plan:art', (key, o) => gamePlan.art(intakeProject(key), o, async (prompt) => {
+    if (o.generate === true) {
+      return { ext: '.png', bytes: await renderReviewImage(intakeProject(key), { prompt, size: '1536x1024' }) };
+    }
+    const extensions = ['png', 'jpg', 'jpeg'];
+    const result = await dialog.showOpenDialog(win, { title: 'Choose an art sample', properties: ['openFile'], filters: [{ name: 'Images', extensions }] });
+    if (result.canceled) return null;
+    const source = result.filePaths[0];
+    const ext = path.extname(source).toLowerCase();
+    const stat = fs.lstatSync(source);
+    if (!extensions.includes(ext.slice(1)) || !stat.isFile() || stat.size > 12 * 1024 * 1024) {
+      throw new Error('Choose a PNG or JPEG image under 12 MB.');
+    }
+    const bytes = fs.readFileSync(source);
+    if (nativeImage.createFromBuffer(bytes).isEmpty()) throw new Error('That image could not be decoded.');
+    return { ext, bytes };
+  }));
+  handle('game-plan:handoff', (key, to) => {
+    const project = intakeProject(key);
+    return gamePlan.handoff(project, (file) => sendReview(project, to,
+      `The owner approved the playable slice. Read "${file}" and WORKFLOW.md (if present). Build only the approved playable slice, using the approved wording and visual references. Show the owner the build and acceptance-check evidence. Publishing and spending still follow owner approval and the workflow.`, true));
+  });
+  handle('game-plan:mockup', (key) => {
+    const project = intakeProject(key);
+    if (!project.team?.agents.length) throw new Error('Set up a team in Studio first.');
+    return gamePlan.requestMockup(project, (file) => sendReview(project, targetAgent(project, 'lead').id,
+      `The owner approved the art direction. Read "${file}" and WORKFLOW.md (if present). Preserve the approved wording and sample images. Write GAME_DIRECTION.md from the approved plan and mockup/PROMPTS.md with 12 image prompts. If WORKFLOW.md assigns artwork to the team and authorizes the spend, make the pictures with the specified service and save them in mockup/. Otherwise leave the prompts for the owner. Ask the owner to review in Mockup. Stay in design and do not start the build from this request.`, true));
+  });
+  handle('reviews:list', (key) => ({ kinds: reviewKinds, items: reviews.list(intakeProject(key)) }));
+  handle('reviews:create', (key, o) => {
+    const project = intakeProject(key);
+    reviewRecipient(project, o.assignee);
+    return reviews.create(project, o);
+  });
+  handle('reviews:submit', async (key, o) => {
+    const project = intakeProject(key);
+    if (o.fromAgent) return reviews.submit(project, o.id, null, o.notes);
+    const result = await dialog.showOpenDialog(win, {
+      title: 'Choose review files',
+      properties: ['openFile', 'multiSelections'],
+      filters: [{ name: 'Review files', extensions: reviewFormats }],
+    });
+    return result.canceled ? null : reviews.submit(project, o.id, result.filePaths, o.notes);
+  });
+  handle('reviews:feedback', (key, o) => {
+    const project = intakeProject(key);
+    return reviews.feedback(project, o, (to, message) => sendReview(project, to, message));
+  });
+  handle('reviews:image-status', (projectKey) => {
+    const project = intakeProject(projectKey);
+    const provider = imageProvider(project);
+    return { provider, connected: Boolean(reviewApiKey(project, provider)) };
+  });
+  handle('reviews:image-key', (projectKey, provider, value) => {
+    const project = intakeProject(projectKey);
+    const key = typeof value === 'string' ? value.trim() : '';
+    if (provider !== 'openai' && provider !== 'gemini') throw new Error('Choose an image provider.');
+    if (!key) {
+      writeJSON(reviewKeyPath(project, 'settings'), { provider });
+      return true;
+    }
+    if (key.length > 1024 || /[^\x21-\x7e]/.test(key)) throw new Error('Enter a valid API key.');
+    if (!safeStorage.isEncryptionAvailable() || safeStorage.getSelectedStorageBackend?.() === 'basic_text') {
+      throw new Error('Secure local storage is unavailable. Set OPENAI_API_KEY or GEMINI_API_KEY in your environment to use image generation.');
+    }
+    writeJSON(reviewKeyPath(project, provider), {
+      encrypted: safeStorage.encryptString(key).toString('base64'),
+      expiresAt: Date.now() + reviewKeyLifetime,
+    });
+    writeJSON(reviewKeyPath(project, 'settings'), { provider });
+    return true;
+  });
+  handle('reviews:generate', async (key, o) => {
+    const project = intakeProject(key);
+    const requestKey = JSON.stringify([key, o.id]);
+    if (imageRequests.has(requestKey)) throw new Error('An image is already being generated for this review.');
+    imageRequests.add(requestKey);
+    try {
+      const provider = imageProvider(project);
+      return await reviews.generate(project, o, options => renderReviewImage(project, options, provider), provider === 'gemini' ? GEMINI_MODEL : imageModel);
+    } finally {
+      imageRequests.delete(requestKey);
+    }
+  });
+  handle('reviews:approve', (key, o) => reviews.approve(intakeProject(key), o.id, o.revision));
+  handle('reviews:reveal', (key, id, revision, index) => {
+    shell.showItemInFolder(reviews.artifact(intakeProject(key), id, revision, index));
+  });
+  handle('reviews:preview', (key, id, revision, index) => {
+    const file = reviews.artifact(intakeProject(key), id, revision, index);
+    if (/\.(png|jpe?g|webp|gif)$/i.test(file)) return imageData(file);
+    if (/\.(md|txt)$/i.test(file)) {
+      if (fs.statSync(file).size > 1024 * 1024) throw new Error('This document is too large for an inline preview.');
+      return fs.readFileSync(file, 'utf8');
+    }
+    throw new Error('This file does not have an inline preview.');
+  });
+  handle('reviews:handoff', (key, o) => {
+    const project = intakeProject(key);
+    return reviews.handoff(project, o, (to, message) => sendReview(project, to, message, true));
+  });
   handle('settings:save', (patch) => {
     const ok = {};
     if (patch && typeof patch.theme === 'string' && Object.prototype.hasOwnProperty.call(THEME_BAR, patch.theme)) ok.theme = patch.theme;
@@ -1708,6 +2083,7 @@ function wireIpc() {
 
 /* ------------------------------------------------------------------ boot */
 
+if (TESTING && process.env.ORBIE_REVIEW_LIVE_TEST === '1') require('./selftest').isolate(app);
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) app.quit();
 else {

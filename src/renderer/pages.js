@@ -2,12 +2,13 @@
 // The Studio tab is the board with the live terminals (app.js). Every page here shows real data of the open game.
 'use strict';
 
-const PAGES = [['home', 'Home'], ['studio', 'Studio'], ['previews', 'Previews'], ['status', 'Status'], ['usage', 'Usage'], ['team', 'Team'], ['questions', 'Questions']];
+const PAGES = [['home', 'Home'], ['studio', 'Studio'], ['reviews', 'Reviews'], ['previews', 'Previews'], ['status', 'Status'], ['usage', 'Usage'], ['team', 'Team'], ['questions', 'Questions']];
 const svg = (d, extra) => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${extra || ''}<path d="${d}"></path></svg>`;
 const NAV_ICON = {
   home: svg('M3 11l9-7 9 7v9h-6v-6H9v6H3z'),
   studio: svg('M3 4h7v5H3zM14 4h7v5h-7zM14 15h7v5h-7zM10 6.500h4M17.500 9v6'),
   previews: svg('M3 5h18v12H3zM8 21h8M12 17v4'),
+  reviews: svg('M4 4h16v16H4zM7 13l3 3 7-8'),
   status: svg('M3 12h4l2-6 4 12 2-6h6'),
   usage: svg('M12 3c3 3 4 6 4 9l2 3-3 1-1 3h-4l-1-3-3-1 2-3c0-3 1-6 4-9z'),
   team: svg('M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3 19c0-3 3-5 6-5s6 2 6 5M16 5.200a3 3 0 0 1 0 5.600M17.500 14.300c2 .700 3.500 2.300 3.500 4.700'),
@@ -93,7 +94,7 @@ function pageDirty() {
   clearTimeout(dirtyTimer);
   dirtyTimer = setTimeout(() => {
     renderNav();
-    if (pageEl.hidden || ['usage', 'newgame', 'approval'].includes(S.page)) return;
+    if (pageEl.hidden || ['usage', 'newgame', 'approval', 'reviews', 'gameplan'].includes(S.page)) return;
     if (S.page === 'studio') { const w = activeWs(); if (w && w.team && typeof refreshCanvas === 'function') refreshCanvas(w); return; }
     const f = document.activeElement;
     if (f && pageEl.contains(f) && /^(INPUT|TEXTAREA|SELECT)$/.test(f.tagName)) return pageDirty(); // never wipe text the owner is typing
@@ -107,7 +108,7 @@ function needGame(what) {
 }
 function drawPage() {
   const ws = activeWs();
-  const P = { home: pageHome, studio: pageStudio, previews: pagePreviews, status: pageStatus, usage: pageUsage, team: pageTeam, questions: pageQuestions, newgame: pageNewGame, approval: pageApproval }[S.page] || pageHome;
+  const P = { home: pageHome, studio: pageStudio, reviews: pageReviews, previews: pagePreviews, status: pageStatus, usage: pageUsage, team: pageTeam, questions: pageQuestions, newgame: pageNewGame, approval: pageApproval, gameplan: pageGamePlan }[S.page] || pageHome;
   pageEl.className = 'screen page p-' + S.page;
   put(pageEl, h('div', { class: 'page-in' }, P(ws)));
 }
@@ -122,7 +123,30 @@ const STOPS = [
   ['Milky Way center', 2.5e11, '#f5e9ff', '#8a5aa8'], ['Large Magellanic Cloud', 5e11, '#d8e6ff', '#5f7fd0'], ['Andromeda Galaxy', 1e12, '#ffe9d6', '#a678d8'],
 ].map(([name, at, c1, c2], i) => ({ name, at, c1, c2, i, kind: i >= 16 ? 'gal' : i >= 13 ? 'star' : i >= 1 && i <= 5 ? 'air' : 'planet' }));
 const WARN_AT = 1e9; // Saturn. The app warns here. It never pauses an agent.
-const ROCKET = '<svg viewBox="-24 -14 42 28" aria-hidden="true"><path d="M-11 0h-11" stroke="#ffe08a" stroke-width="5.500" stroke-linecap="round"></path><path d="M-9-6l-6-5v22l6-5z" fill="#e2493b"></path><path d="M-10-6.500h12c6 0 10 3.500 12 6.500-2 3-6 6.500-12 6.500h-12z" fill="#fff" stroke="#3a2456" stroke-width="1.200" stroke-linejoin="round"></path><circle cx="3" cy="0" r="2.800" fill="#8a5aa8"></circle></svg>';
+const ROCKET = `<svg viewBox="-48 -23 96 46" aria-hidden="true">
+  <defs>
+    <linearGradient id="flight-hull" x2="0" y2="1">
+      <stop stop-color="#f8fbff"/><stop offset=".46" stop-color="#cfdaf6"/><stop offset=".55" stop-color="#9aaad8"/><stop offset="1" stop-color="#536695"/>
+    </linearGradient>
+    <linearGradient id="flight-plume">
+      <stop stop-color="#7258ff" stop-opacity="0"/><stop offset=".48" stop-color="#a083ff" stop-opacity=".8"/><stop offset=".78" stop-color="#87deff"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+  </defs>
+  <g class="rocket-exhaust">
+    <path d="M-17-6C-29-9-39-5-47 0c8 5 18 9 30 6z" fill="url(#flight-plume)"/>
+    <path d="M-17-2.6C-26-4-33-2-38 0c5 2 12 4 21 2.6z" fill="#d8f4ff"/>
+    <path d="M-35-7h-7m3 14h-5" stroke="#c5acff" stroke-width="1.3" stroke-linecap="round"/>
+  </g>
+  <path d="M-8-7l-10-12h9L6-8M-8 7l-10 12h9L6 8" fill="#8d68e4" stroke="#e4cdff" stroke-width="1"/>
+  <path d="M-11-6h-6l-3 3v6l3 3h6z" fill="#53658e" stroke="#a4afd7" stroke-width="1"/>
+  <path d="M-13-8H7c12 0 23 4 29 8-6 4-17 8-29 8h-20z" fill="url(#flight-hull)" stroke="#f2efff" stroke-width="1.15"/>
+  <path d="M26-4.8 36 0l-10 4.8 2-4.8z" fill="#aa88f6"/>
+  <path d="M-11-4H4m-15 8H6M-8-8V8" fill="none" stroke="#758bbb" stroke-width=".8"/>
+  <circle cx="11.5" cy="0" r="5.3" fill="#465476" stroke="#f1eaff" stroke-width="1"/>
+  <circle cx="11.5" cy="0" r="3.6" fill="#213d66"/>
+  <path d="M9-1.3q1.7-2 4-.9" fill="none" stroke="#a1eaff" stroke-width="1.2" stroke-linecap="round"/>
+  <path d="M-3 0h5" stroke="#bdedff" stroke-width="1.2" stroke-linecap="round"/>
+</svg>`;
 function flightPos(total) {
   let i = 0;
   while (i < STOPS.length - 1 && total >= STOPS[i + 1].at) i++;
@@ -131,7 +155,10 @@ function flightPos(total) {
   return { i, frac, pos: i + frac, prev: STOPS[i], next: STOPS[i + 1] };
 }
 function orb(s, size) {
-  return h('span', { class: 'orb ' + s.kind + (s.name === 'Saturn' ? ' ring' : ''), 'aria-hidden': 'true', style: { width: size + 'px', height: size + 'px', background: `radial-gradient(circle at 32% 30%, ${s.c1}, ${s.c2})`, color: s.c1 } });
+  const surface = ['earth', '', '', '', '', '', 'crater', 'crater', 'banded', 'banded', 'banded', 'banded', 'crater'][s.i] || '';
+  const classes = ['orb', s.kind, surface, s.name === 'Saturn' ? 'ring' : ''].filter(Boolean).join(' ');
+  return h('span', { class: classes, 'aria-hidden': 'true', style: { width: size + 'px', height: size + 'px', '--orb-light': s.c1, '--orb-dark': s.c2, color: s.c1 } },
+    h('span', { class: 'orb-surface' }));
 }
 const usageCache = {}; // key -> { at, total, today, byAgent }
 async function loadUsage(ws) {
@@ -145,16 +172,32 @@ async function loadUsage(ws) {
   return (usageCache[ws.key] = { at: Date.now(), total, today, byAgent });
 }
 function rocketStrip(ws) {
-  const box = h('button', { class: 'gcard strip', title: 'Open the Usage screen', on: { click: () => goPage('usage') } }, h('p', { class: 'hint', text: 'Reading the token logs of this game…' }));
+  const title = h('header', { class: 'flight-header' }, h('h2', { text: 'Rocket flight' }),
+    h('button', { class: 'btn sm flight-usage', on: { click: () => goPage('usage') } }, 'View usage', h('span', { 'aria-hidden': 'true', text: '↗' })));
+  const body = h('div', { class: 'flight-body', 'aria-live': 'polite' }, h('p', { class: 'hint', text: 'Reading token usage…' }));
+  const box = h('section', { class: 'space flight-card', 'aria-label': `Rocket flight for ${ws.name}` },
+    h('div', { class: 'stars', 'aria-hidden': 'true' }), title, body);
   loadUsage(ws).then((u) => {
     const f = flightPos(u.total);
-    put(box, h('div', { class: 'strip-top' }, h('div', null, h('div', { class: 'lab', text: 'Rocket flight of ' + ws.name }), h('div', { class: 'big', text: fmtTok(u.total) + ' tokens' })),
-      h('div', { class: 'strip-r' }, h('span', { class: 'chip', text: fmtTok(u.today) + ' today' }), f.next ? h('span', { class: 'chip', text: `${fmtTok(f.next.at - u.total)} to ${f.next.name}` }) : h('span', { class: 'chip', text: 'The flight reached Andromeda' }))),
-      h('div', { class: 'space mini' }, h('div', { class: 'stars' }),
-        h('div', { class: 'leg' }, h('div', { class: 'leg-end' }, orb(f.prev, 34), h('b', { text: f.prev.name })),
-          h('div', { class: 'leg-line' }, h('span', { class: 'done', style: { width: (f.frac * 100).toFixed(1) + '%' } }), h('span', { class: 'rocket', style: { left: (f.frac * 100).toFixed(1) + '%' }, html: ROCKET })),
-          f.next ? h('div', { class: 'leg-end' }, orb(f.next, 34), h('b', { text: f.next.name })) : null)));
-  }).catch((e) => put(box, h('p', { class: 'hint', text: e.message })));
+    const percent = f.next ? Math.min(99.9, Math.floor(f.frac * 1000) / 10) : 100;
+    const endpoint = (stop, label) => h('div', { class: 'flight-stop' },
+      h('span', { class: 'flight-orbit' }, orb(stop, 32)),
+      h('div', null, h('span', { class: 'flight-label', text: label }), h('b', { text: stop.name })));
+    put(body,
+      h('div', { class: 'flight-total' },
+        h('span', { class: 'flight-label', text: 'Total tokens' }),
+        h('strong', { class: 'flight-number', title: u.total.toLocaleString(), text: fmtTok(u.total) }),
+        h('span', { class: 'flight-today' }, h('b', { text: fmtTok(u.today) }), ' today')),
+      h('div', { class: 'flight-route' },
+        h('div', { class: 'flight-route-head' },
+          h('span', { class: 'flight-label', text: f.next ? 'Next milestone' : 'Flight complete' }),
+          f.next ? h('span', { class: 'flight-remaining' }, h('b', { text: fmtTok(f.next.at - u.total) }), ' tokens remaining') : null),
+        h('div', { class: 'flight-leg' }, endpoint(f.prev, 'Reached'),
+          f.next ? h('div', { class: 'flight-track', role: 'progressbar', 'aria-label': `Progress toward ${f.next.name}`, 'aria-valuenow': percent,
+            style: { '--flight-progress': percent + '%' } }, h('span', { class: 'flight-fill' }),
+              h('span', { class: 'rocket', html: ROCKET }), h('span', { class: 'flight-percent', 'aria-hidden': 'true', text: percent + '%' })) : null,
+          f.next ? endpoint(f.next, 'Next') : null)));
+  }).catch((e) => put(body, h('p', { class: 'hint', text: e.message })));
   return box;
 }
 
@@ -163,13 +206,33 @@ function rocketStrip(ws) {
 function pageHome(ws) {
   const info = S.info || { settings: {} };
   const recent = (info.settings.recent || []).slice(0, 6);
-  const games = h('section', { class: 'gcard' }, h('h2', { text: 'Your games' }),
+  const clearRecent = async (recentPath) => {
+    const result = await safely(() => D.clearRecentProjects(recentPath));
+    if (result) { info.settings.recent = result; if (S.page === 'home') drawPage(); }
+  };
+  const games = h('section', { class: 'gcard' }, h('div', { class: 'gc-head' }, h('h2', { text: 'Your games' }),
+    recent.length ? h('button', { class: 'btn sm', text: 'Clear recent', on: { click: async () => {
+      if (await confirmBox('Clear recent games?', 'Remove the recent entries from Your games. Your project folders stay on disk.', 'Clear recent')) await clearRecent();
+    } } }) : null),
     recent.length ? h('div', { class: 'games' }, recent.map((r, i) => {
       const open = S.tabs.find(w => w.path.toLowerCase() === r.path.toLowerCase());
-      return h('button', { class: 'game-row' + (open && open.key === S.active ? ' on' : ''), title: r.path, on: { click: () => { if (open) { activate(open.key); } else openPath(r.path); } } },
+      return h('div', { class: 'game-list-row' },
+      h('button', { class: 'game-row' + (open && open.key === S.active ? ' on' : ''), title: r.path, on: { click: () => { if (open) { activate(open.key); } else openPath(r.path); } } },
         h('span', { class: 'av', 'aria-hidden': 'true', style: { width: '42px', height: '42px', background: COLORS[i % COLORS.length], fontSize: '14px' } }, String(r.name || '?').split(/\s+/).map(w => w[0]).join('').slice(0, 2).toUpperCase()),
-        h('span', { class: 'gr-t' }, h('b', { text: r.name }), h('span', { text: r.path })), h('span', { class: 'chip', text: open ? (open.key === S.active ? 'Open now' : 'Open') : 'Recent' }));
-    })) : h('p', { class: 'empty-note', text: 'No games yet. Press New game and pick a folder.' }));
+        h('span', { class: 'gr-t' }, h('b', { text: r.name }), h('span', { text: r.path })), h('span', { class: 'chip', text: open ? (open.key === S.active ? 'Open now' : 'Open') : 'Recent' })),
+      h('button', { class: 'btn sm game-more', text: '⋯', 'aria-label': `Actions for ${r.name}`, 'aria-haspopup': 'menu', on: { click: e => menu(e.currentTarget, [
+        { head: r.name },
+        { label: 'Remove from recent', run: () => clearRecent(r.path) },
+        { label: 'Delete project folder…', sub: r.path, run: async () => {
+          if (open) return deleteProjectFolder(open);
+          const result = await safely(() => D.deleteRecentProjectFolder(r.path));
+          if (!result) return;
+          info.settings.recent = result.recent;
+          if (S.page === 'home') drawPage();
+          toast(`${r.name} moved to the Recycle Bin.`);
+        } },
+      ]) } }));
+    })) : h('p', { class: 'empty-note', text: 'No recent games. Choose New game to start again.' }));
   const agents = h('section', { class: 'gcard' }, h('div', { class: 'gc-head' }, h('h2', { text: 'Agents' }), ws && ws.team ? h('button', { class: 'btn sm', text: 'Status', on: { click: () => goPage('status') } }) : null),
     ws && ws.team ? h('div', { class: 'arow' }, ws.team.agents.map(a => h('button', { class: 'acard', title: a.role || a.name, on: { click: () => openBig(ws, a.id) } }, avatar(a, ws, 56), h('b', { text: a.name }), statusPill(statusOf(ws, a.id)))))
       : h('p', { class: 'empty-note', text: ws ? 'This game has no team yet. Open the Studio and pick a team.' : 'Open a game to see its agents.' }));
@@ -181,7 +244,10 @@ function pageHome(ws) {
   const ok = (good, text) => h('span', { class: 'chip ' + (good ? 'ok' : 'warn'), text: (good ? '✓ ' : '! ') + text });
   return [
     h('header', { class: 'hero' }, h('img', { src: 'logo.svg', alt: '' }), h('div', null, h('h1', { text: 'Orbie Studio' }), h('p', { class: 'tagline', text: 'Your team\'s AI game studio' })),
-      h('div', { class: 'pacts' }, ws ? h('button', { class: 'btn big', text: 'Open the Studio', on: { click: () => studioView('canvas') } }) : null, ws && ws.team ? h('button', { class: 'btn big', text: 'Mockup approval', on: { click: () => { S.page = 'approval'; paintPage(); } } }) : null, h('button', { class: 'btn big' + (ws ? '' : ' primary'), text: 'Open project folder', on: { click: openProjectFlow } }))),
+      h('div', { class: 'pacts' }, ws ? h('button', { class: 'btn primary big', text: 'Game plan', on: { click: openGamePlan } }) : null,
+        ws ? h('button', { class: 'btn big', text: 'Open the Studio', on: { click: () => studioView('canvas') } }) : null,
+        ws && ws.team ? h('button', { class: 'btn big', text: 'Mockup approval', on: { click: () => { S.page = 'approval'; paintPage(); } } }) : null,
+        h('button', { class: 'btn big' + (ws ? '' : ' primary'), text: 'Open project folder', on: { click: openProjectFlow } }))),
     ws ? rocketStrip(ws) : needGame('Pick the folder of a game. Its agents start side by side, and the rocket flight begins.'),
     h('div', { class: 'cols3' }, games, agents, needs),
     h('footer', { class: 'pc' }, ok(!!info.claudePath, 'Claude Code'), ok(!!info.gitPath, 'Git'), ok(!!info.curlPath, 'Status lights'),

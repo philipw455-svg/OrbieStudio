@@ -221,7 +221,18 @@ function renderInspector(ws) {
   const a = agentById(ws, S.sel[ws.key]) || leadAgent(ws);
   const st = statusOf(ws, a.id), on = running(ws, a.id);
   const model = (MODELS.find(m => m[0] === (a.model || '')) || ['', a.model || 'Default'])[1];
-  const mode = (MODES.find(m => m[0] === (a.permissionMode || 'default')) || ['', ''])[1];
+  const mode = (MODES.find(m => m[0] === (a.permissionMode || 'default')) || ['', a.permissionMode])[1];
+  const command = a.command || 'claude';
+  const isClaude = command === 'claude';
+  const config = [
+    ['Launch command', command],
+    ...(isClaude ? [
+      ['Model', model],
+      ['Permission mode', mode],
+      ['MCP access', Array.isArray(a.mcp) ? ['Orbie Studio', ...a.mcp.filter(id => Object.hasOwn(ws.team.mcpServers || {}, id))].join(', ') : 'Inherited + Orbie Studio'],
+    ] : []),
+    ['Team autostart', a.autostart === false ? 'Off' : 'On'],
+  ];
   const replies = ws.replies.filter(r => r.agentId === a.id).slice(-3);
   const input = h('input', { class: 'input', placeholder: 'Message ' + a.name, 'aria-label': 'Message ' + a.name });
   const send = async () => {
@@ -231,9 +242,14 @@ function renderInspector(ws) {
   };
   put(cv.side,
     h('div', { class: 'ac-top' }, avatar(a, ws, 52), h('div', { class: 'ac-t' }, h('h2', { text: a.name }), h('p', { text: a.role || '' }))),
-    h('div', { class: 'ac-meta' }, statusPill(st), a.command && a.command !== 'claude' ? h('span', { class: 'chip', text: 'Runs: ' + a.command }) : h('span', { class: 'chip', text: model }), mode ? h('span', { class: 'chip' + (a.permissionMode === 'bypassPermissions' ? ' warn' : ''), text: mode }) : null),
-    h('div', null, h('div', { class: 'lab', text: 'Now' }), h('p', { class: 'ac-note', text: agentNote(ws, a) || 'Not started.' })),
-    h('button', { class: 'btn primary big wide', text: 'Open the big view', title: 'Open the live terminal of this agent', on: { click: () => openBig(ws, a.id) } }),
+    h('div', { class: 'ac-meta' }, statusPill(st)),
+    h('div', null, h('div', { class: 'lab', text: 'Current activity' }), h('p', { class: 'ac-note', text: agentNote(ws, a) || 'Not started.' })),
+    h('section', { class: 'agent-config', 'aria-label': 'Agent configuration' },
+      h('div', { class: 'gc-head' }, h('span', { class: 'lab', text: 'Configuration' }),
+        h('button', { class: 'btn sm', text: 'Agent settings', on: { click: () => teamModal(ws, a.id) } })),
+      h('dl', null, config.map(([label, value]) => h('div', null,
+        h('dt', { text: label }), h('dd', { class: 'mono', text: value }))))),
+    h('button', { class: 'btn primary big wide', text: 'Open terminal', title: 'Open the live terminal of this agent', on: { click: () => openBig(ws, a.id) } }),
     h('div', { class: 'ac-acts' }, on ? h('button', { class: 'btn', text: 'Stop', on: { click: () => stopAgent(ws, a.id) } }) : h('button', { class: 'btn', text: 'Start', on: { click: () => startAgent(ws, a.id, { resume: true }) } }),
       on ? h('button', { class: 'btn', text: 'Restart', on: { click: () => restartAgent(ws, a.id) } }) : null, h('button', { class: 'btn ghost', text: 'All answers', on: { click: () => repliesModal(ws, a.id) } })),
     h('div', { class: 'chat' }, h('div', { class: 'lab', text: 'Newest answers' }),

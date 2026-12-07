@@ -1,5 +1,5 @@
 /* Orbie Studio glass look. Loaded after app.css, so these rules win.
-   Four themes on <html data-theme>: dark (Dusk, the default), light (Daylight), aurora, midnight.
+   Themes on <html data-theme>: observatory (default), dark (Dusk), light (Daylight), aurora, midnight.
    Terminals stay dark in every theme, because Claude Code draws its own dark colors. */
 
 :root{
@@ -11,6 +11,17 @@
   --accent:#8cc4ff; --accent-ink:#0a1626; --accent-hi:#b3d8ff;
   --hover:rgba(255,255,255,.08); --dot:rgba(255,255,255,.10); --glow:rgba(255,236,214,.11);
   --r:14px; color-scheme:dark;
+}
+:root[data-theme="observatory"]{
+  --base:#171629;
+  --w1:rgba(116,87,173,.29); --w2:rgba(36,69,124,.28);
+  --w3:rgba(52,43,87,.55); --w4:rgba(108,86,162,.20);
+  --panel:rgba(42,39,64,.76); --panel-2:rgba(188,173,233,.09);
+  --raise:rgba(188,173,233,.18); --solid:#28253e; --hi:rgba(218,207,255,.15);
+  --line:rgba(197,181,241,.17); --line-2:rgba(197,181,241,.30);
+  --fg:#f4f0ff; --fg-2:#ddd7ed; --muted:#beb5d2; --faint:#958cac;
+  --accent:#c1a9ff; --accent-hi:#d5c4ff; --accent-ink:#1a142c;
+  --glow:rgba(173,145,238,.10);
 }
 :root[data-theme="aurora"]{
   --base:#06130f; --w1:rgba(60,220,160,.38); --w2:rgba(70,120,255,.46); --w3:rgba(18,72,82,.62); --w4:rgba(190,110,255,.30);

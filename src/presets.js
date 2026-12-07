@@ -89,7 +89,7 @@ function builder(ctx, color) {
 function artist(ctx, color) {
   return agent({
     id: 'artist', name: '3D artist', role: 'Models and art in Blender', color, mcp: ['blender'],
-    prompt: `You are the 3D artist for {project}. ${TALK} ${HOUSE} You make original models, props and art in Blender, at real scale for a ${ctx.label === 'nothing yet' ? 'game' : ctx.label + ' game'}, with sensible polygon counts and clean names. Follow the art direction in GAME_PLAN.md. Take steps only from the Supervisor. Every drop goes to QA for a check before the builder places it. Use report_status to say what you are doing. Reply that you are ready, then wait for your first step.`,
+    prompt: `You are the 3D artist for {project}. ${TALK} ${HOUSE} You make original models, props and art in Blender, at real scale for a ${ctx.label === 'nothing yet' ? 'game' : ctx.label + ' game'}, with sensible polygon counts and clean names. Follow the art direction in GAME_PLAN.md. When WORKFLOW.md names an art service, you also make the 2D art with it (mockup pictures, concept art, textures, icons, Steam store art), inside its budget and with every cost in SPEND.md. Take steps only from the Supervisor. Every drop goes to QA for a check before the builder places it. Use report_status to say what you are doing. Reply that you are ready, then wait for your first step.`,
   });
 }
 function qa(ctx, color) {
@@ -167,4 +167,27 @@ function forFolder(projectPath) {
   const best = ctx.engine === 'roblox' ? 'roblox' : 'studio';
   return { detected: ctx, best, presets: LIST.map(p => ({ id: p.id, name: p.name, count: p.count(ctx), blurb: p.blurb(ctx) })) };
 }
-module.exports = { COLORS, MCP, ENGINES, detect, forFolder, list: LIST.map(p => ({ id: p.id, name: p.name, count: p.count(detect('/nonexistent')), blurb: p.blurb(detect('/nonexistent')), build: (a) => p.build(Object.assign({}, a, { ctx: detect(a.projectPath) })) })) };
+// The platform the owner picked in the New game quiz wins over what the folder looks like.
+function withEngine(ctx, engine) {
+  return Object.hasOwn(ENGINES, String(engine)) && engine !== 'none' ? Object.assign(ctx, { engine, label: ENGINES[engine].label }) : ctx;
+}
+// The full-game plan: 14 phases from idea to release. The order follows the public workflow in
+// Glitch's "AI Prompts for Game Development" README; the wording is our own (that repo has no license).
+const FULL_PHASES = [
+  ['Story and art direction', 'The story, GAME_DIRECTION.md and the 12-picture mockup.', 'The owner approves the mockup.'],
+  ['Project setup and test automation', 'The project structure, code rules, and a test tool that can drive the game, press its buttons and take screenshots.', 'A test starts the empty game and saves a screenshot.'],
+  ['Online services', 'Only for online games: accounts, saves, purchases and leaderboards with the rules on the server. An offline game skips this phase.', 'The server tests pass, or the lead writes why the game needs no server.'],
+  ['Visual quality bar', 'A score sheet that compares the look with good games of the same kind, and an asset pipeline every picture and model goes through.', 'The score sheet exists and one asset went through the pipeline.'],
+  ['Sound and video plan', 'The list of sound effects and music loops the game needs, and how each kind of media loads and is compressed.', 'MEDIA_PLAN.md exists and one sound plays in the game.'],
+  ['First key assets', 'A few important assets made well, simple collision shapes kept apart from the visual models, and a UI kit with every button state.', 'QA checks the assets in the game with screenshots.'],
+  ['Analytics events', 'The list of player events to track, with names that do not depend on the language, and tracking that never breaks the game when it fails.', 'The events fire in a test run.'],
+  ['First playable build', 'One complete path through the game with a real way to win and to lose. Small and finished beats big and broken.', 'Someone else can play it from start to end; QA passes it.'],
+  ['Onboarding', 'Teach the game through play: one idea at a time, an early win, skippable for experienced players.', 'A new player gets through the first session without help.'],
+  ['Playtest and fix', 'Real players test it; fixes are ranked by evidence (data, recordings, bug reports), not by opinion.', 'The top problems are fixed and the core loop clearly works.'],
+  ['Mobile and performance', 'If the game runs on phones: test on real devices for speed, memory, heat and touch controls. Otherwise: frame rate and loading times on the target PCs.', 'The performance targets are met and the desktop tests still pass.'],
+  ['Final visual polish', 'Lighting, materials, effects, animation and UI with Low and Ultra graphics settings, judged by before and after screenshots of the same moment. This uses many tokens: ask the owner for a budget first.', 'The owner approves the before and after screenshots.'],
+  ['Release pipeline', 'Repeatable builds, required tests, separate test and live setups, backups, monitoring and a way to roll back. Publishing still waits for the owner.', 'A test build goes through the whole pipeline.'],
+  ['Finish the game', 'Complete the approved game from every plan made above, without inventing a different game.', 'The owner approves the release build. Only the owner publishes.'],
+].map(([name, goal, done]) => ({ name, goal, done, agents: [] }));
+
+module.exports = { COLORS, MCP, ENGINES, FULL_PHASES, detect, forFolder, list: LIST.map(p => ({ id: p.id, name: p.name, count: p.count(detect('/nonexistent')), blurb: p.blurb(detect('/nonexistent')), build: (a) => p.build(Object.assign({}, a, { ctx: withEngine(detect(a.projectPath), a.engine) })) })) };

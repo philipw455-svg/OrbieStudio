@@ -148,11 +148,38 @@ function activate(key) {
 async function closeTab(ws) {
   const live = Object.keys(ws.status).filter(id => running(ws, id)).length;
   if (live && !(await confirmBox('Close project?', `${live} agent${live === 1 ? ' is' : 's are'} running in ${ws.name}. Closing the project stops them.`, 'Close and stop', true))) return;
-  await safely(() => D.closeProject(ws.key));
+  if (!await safely(() => D.closeProject(ws.key))) return;
+  removeProjectTab(ws);
+}
+
+function removeProjectTab(ws) {
   for (const t of Object.values(ws.terms)) t.term.dispose();
   ws.el.remove();
   S.tabs = S.tabs.filter(x => x !== ws);
-  activate(S.tabs.length ? S.tabs[S.tabs.length - 1].key : null);
+  if (S.active === ws.key) {
+    if (!S.tabs.length) S.page = 'home';
+    activate(S.tabs.at(-1)?.key || null);
+  } else {
+    renderTabs();
+    paintPage();
+  }
+}
+
+async function deleteProjectFolder(ws) {
+  const result = await safely(() => D.deleteProjectFolder(ws.key));
+  if (!result) return;
+  S.info.settings.recent = result.recent;
+  removeProjectTab(ws);
+  toast(`${ws.name} moved to the Recycle Bin.`);
+}
+
+async function selfCleanProject(ws) {
+  const result = await safely(() => D.selfCleanProject(ws.key));
+  if (!result) return;
+  const { removed, failed } = result;
+  const message = removed ? `Moved ${removed} unused Game plan art file${removed === 1 ? '' : 's'} to the Recycle Bin.` :
+    failed ? 'No unused Game plan art files could be moved.' : 'No unused Game plan art files found.';
+  toast(failed ? `${message} ${failed} could not be moved.` : message, failed ? 'err' : '');
 }
 
 /* ------------------------------------------------------------------ welcome */
@@ -309,6 +336,7 @@ async function choosePreset(ws) {
       const p = await D.applyPreset(ws.key, pick);
       ws.team = p.team; ws.loops = p.loops || []; ws.name = p.name;
       setupBoard(ws); renderSide(ws); renderTabs(); fillComposerTargets(ws); loadLaunchers(ws);
+      if (activeWs() === ws && S.page === 'studio') paintPage();
       toast('Team saved. Press Launch team to start the agents.');
     } }] });
 }
@@ -505,6 +533,7 @@ function showView(ws, v) {
 }
 
 /* the "tell the team" bar */
+const ORBIE = '#orbie'; // the "Ask Orbie" target; '#' never appears in an agent id
 function buildComposer(ws) {
   ws.composer = { to: 'lead', comment: false, about: '' };
   const sel = h('select', { class: 'select c-to', 'aria-label': 'Send to' });
@@ -516,11 +545,13 @@ function buildComposer(ws) {
     const text = ta.value.trim();
     if (!text) return;
     const c = ws.composer;
+    if (sel.value === ORBIE) { ta.value = ''; grow(); suggestTeamFlow(ws, text); return; }
     const r = await safely(() => D.say(ws.key, { to: sel.value, text, comment: c.comment, about: c.about }));
     if (r && r.command) { ta.value = ''; grow(); const tgt = sel.value === 'lead' ? leadAgent(ws) : agentById(ws, sel.value); if (tgt && ws.terms[tgt.id]) setTimeout(() => ws.terms[tgt.id].term.focus(), 500); toast(`Ran in ${r.sent.join(', ')}`); return; }
     if (r) { ta.value = ''; grow(); setComposer(ws, c.comment ? { to: 'lead' } : { to: sel.value }); ta.blur(); toast(`Sent to ${r.sent.join(', ')}${r.missed.length ? '. Not running: ' + r.missed.join(', ') : ''}`); }
   };
   ta.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); } });
+  sel.addEventListener('change', () => setComposer(ws, { to: sel.value }));
   const speakOn = (() => { try { return localStorage.getItem('deck.speak') === '1'; } catch (e) { return false; } })();
   const speakBtn = icon('speak', 'Read questions from agents aloud', () => {
     const on = !speakBtn.classList.contains('on');
@@ -538,7 +569,7 @@ function buildComposer(ws) {
 function fillComposerTargets(ws) {
   const { sel } = ws.composerEls;
   const lead = ws.team ? (ws.team.agents.find(a => a.lead) || ws.team.agents[0]) : null;
-  const opts = [['lead', lead ? `${lead.name} (routes it)` : 'Lead agent'], ...(ws.team ? ws.team.agents.map(a => [a.id, a.name]) : []), ['everyone', 'Everyone']];
+  const opts = [['lead', lead ? `${lead.name} (routes it)` : 'Lead agent'], ...(ws.team ? ws.team.agents.map(a => [a.id, a.name]) : []), ['everyone', 'Everyone'], [ORBIE, 'Ask Orbie: change the team or phases']];
   const cur = ws.composer.to;
   put(sel, ...opts.map(([v, l]) => h('option', { value: v, text: l, selected: v === cur })));
 }
@@ -550,7 +581,7 @@ function setComposer(ws, o) {
   const a = agentById(ws, ws.composer.to);
   chip.hidden = !ws.composer.comment;
   if (ws.composer.comment) put(chip, `Comment to ${a ? a.name : 'agent'}${ws.composer.about ? ' about ' + ws.composer.about : ''}`, h('button', { class: 'x', title: 'Cancel comment', 'aria-label': 'Cancel comment', text: '×', on: { click: () => setComposer(ws, {}) } }));
-  ta.placeholder = ws.composer.comment ? `Comment to ${a ? a.name : 'the agent'}…` : ws.composer.to === 'lead' ? 'Tell the team… the Supervisor routes it. Start with / to run a command' : ws.composer.to === 'everyone' ? 'Message every running agent… or /command for all of them' : `Message ${a ? a.name : 'the agent'}… or /command to run in it`;
+  ta.placeholder = ws.composer.comment ? `Comment to ${a ? a.name : 'the agent'}…` : ws.composer.to === ORBIE ? 'Tell Orbie how to change the team, e.g. "Work in phases. Phase 1 is story and art: only one agent makes the mockup pictures."' : ws.composer.to === 'lead' ? 'Tell the team… the Supervisor routes it. Start with / to run a command' : ws.composer.to === 'everyone' ? 'Message every running agent… or /command for all of them' : `Message ${a ? a.name : 'the agent'}… or /command to run in it`;
   if (o && Object.keys(o).length) setTimeout(() => ta.focus(), 20);
 }
 async function dictate(ws) {
@@ -683,11 +714,33 @@ async function stopAgent(ws, agentId) {
 async function restartAgent(ws, agentId) {
   const a = agentById(ws, agentId);
   if (!(await confirmBox(`Restart ${a.name}?`, 'It stops and starts again with the current team settings, resuming its conversation if it has one.', 'Restart', true))) return;
+  relaunch(ws, agentId, true);
+}
+async function relaunch(ws, agentId, resume) {
   await safely(() => D.kill(ws.key + ':' + agentId));
   const t0 = Date.now();
   const wait = () => new Promise(r => { const iv = setInterval(() => { if (!running(ws, agentId) || Date.now() - t0 > 5000) { clearInterval(iv); r(); } }, 150); });
   await wait();
-  startAgent(ws, agentId, { resume: true });
+  startAgent(ws, agentId, { resume });
+}
+// Applies a saved team to the agents that run now: removed ones stop, new ones start (when the team runs),
+// a changed model or program restarts that agent, and every other running agent gets its new instructions typed in.
+async function applyLive(ws, before) {
+  const old = (before && before.agents) || [], now = ws.team.agents;
+  const wasRunning = old.filter(a => running(ws, a.id));
+  if (!wasRunning.length) return '';
+  const same = (a, b, keys) => keys.every(k => JSON.stringify(a[k]) === JSON.stringify(b[k]));
+  const wide = !same(before, ws.team, ['phases']) || old.map(a => a.name + a.role).join() !== now.map(a => a.name + a.role).join();
+  const done = { stopped: 0, started: 0, restarted: 0, briefed: 0 };
+  for (const a of wasRunning) if (!now.some(n => n.id === a.id)) { await safely(() => D.kill(ws.key + ':' + a.id)); done.stopped++; }
+  for (const n of now) {
+    const o = old.find(x => x.id === n.id);
+    if (!o) { await startAgent(ws, n.id); done.started++; continue; }
+    if (!running(ws, n.id)) continue;
+    if (!same(o, n, ['command', 'model', 'permissionMode', 'mcp'])) { relaunch(ws, n.id, (o.command || 'claude') === (n.command || 'claude')); done.restarted++; }
+    else if (wide || !same(o, n, ['prompt', 'lead'])) { if (await safely(() => D.briefAgent(ws.key, n.id))) done.briefed++; }
+  }
+  return Object.entries(done).filter(([, v]) => v).map(([k, v]) => `${v} ${k}`).join(', ');
 }
 
 /* other tiles */
@@ -965,29 +1018,35 @@ function focusConsole(ws, agentId) {
 
 /* ------------------------------------------------------------------ suggest a team */
 
-async function suggestTeamFlow(ws) {
-  const status = h('p', { class: 'hint', style: 'font-size:13px;color:var(--fg-2)', text: 'Claude Code is reading the folder (CLAUDE.md, plans, file types, engine files). This takes about a minute and uses your Claude account.' });
-  const close = modal({ title: 'Suggest a team', body: [status, h('div', { class: 'spinner', 'aria-hidden': 'true' })], actions: [{ label: 'Cancel' }] });
+// With a request this is Ask Orbie: the same preview, for a change the owner typed.
+async function suggestTeamFlow(ws, request) {
+  const status = h('p', { class: 'hint', style: 'font-size:13px;color:var(--fg-2)', text: (request ? `Orbie is working on: "${request}". ` : '') + 'Claude Code is reading the folder (CLAUDE.md, plans, file types, engine files). This takes about a minute and uses your Claude account.' });
+  const close = modal({ title: request ? 'Ask Orbie' : 'Suggest a team', body: [status, h('div', { class: 'spinner', 'aria-hidden': 'true' })], actions: [{ label: 'Cancel' }] });
   let r;
-  try { r = await D.suggestTeam(ws.key); } catch (e) { close(); toast(e.message, 'err'); return; }
+  try { r = await D.suggestTeam(ws.key, request); } catch (e) { close(); toast(e.message, 'err'); return; }
   close();
   const team = r.team;
   const rows = team.agents.map(a => h('div', { class: 'loop', style: { '--c': a.color } },
     h('span', { class: 'sw-dot', style: { background: a.color } }),
     h('span', { class: 'ln' }, a.name, a.lead ? h('span', { class: 'pill', style: 'margin-left:8px', text: 'lead' }) : null),
-    h('span', { class: 'mono', style: 'color:var(--muted);font-size:11.5px', text: (MODELS.find(m => m[0] === a.model) || [0, a.model || 'Default'])[1] + (Array.isArray(a.mcp) && a.mcp.length ? ' · ' + a.mcp.join(', ') : '') }),
+    h('span', { class: 'mono', style: 'color:var(--muted);font-size:11.5px', text: (a.command === 'codex' ? 'Codex' : (MODELS.find(m => m[0] === a.model) || [0, a.model || 'Default'])[1]) + (Array.isArray(a.mcp) && a.mcp.length ? ' · ' + a.mcp.join(', ') : '') }),
     h('span', { class: 'ld', text: a.role + (a.prompt ? ' — ' + a.prompt : '') })));
-  modal({ title: 'Suggested team', wide: true, body: [
+  const phases = team.phases || [];
+  modal({ title: request ? 'Change from Orbie' : 'Suggested team', wide: true, body: [
     h('p', { class: 'hint', style: 'font-size:13px;color:var(--fg-2)', text: r.summary || 'Here is what Claude Code suggests for this folder.' }),
     h('div', { class: 'loop-list' }, rows),
+    phases.length ? h('ol', { class: 'next' }, phases.map(x => h('li', { text: `${x.name}: ${x.goal}${x.agents.length ? ' (' + x.agents.map(id => (team.agents.find(a => a.id === id) || {}).name).join(', ') + ')' : ''}` }))) : null,
     ws.team ? h('p', { class: 'hint', text: 'Using it replaces the current team. Running agents keep running until you restart them.' }) : null],
     actions: [{ label: 'Cancel' }, { label: 'Use this team', primary: true, onClick: async () => {
+      const before = ws.team ? JSON.parse(JSON.stringify(ws.team)) : null;
       const p = await D.saveTeam(ws.key, team);
       ws.team = p.team;
       if (!ws.board) setupBoard(ws); else { syncConsoleTiles(ws); renderTiles(ws); arrange(ws, 'lead'); }
       for (const a of ws.team.agents) updateConsoleTile(ws, a.id);
       renderSide(ws); fillComposerTargets(ws); loadLaunchers(ws);
-      toast('Team saved. Edit anything in Team, then press Launch team.');
+      if (activeWs() === ws && S.page === 'studio') paintPage();
+      const live = await applyLive(ws, before);
+      toast((phases.length ? `Team and ${phases.length} phases saved (PHASES.md).` : 'Team saved.') + (live ? ` Applied live: ${live}.` : ' Press Launch team to start it.'));
     } }] });
 }
 
@@ -1334,13 +1393,14 @@ function repliesModal(ws, agentId) {
 /* themes + the light that follows the mouse */
 
 const THEMES = [
+  { id: 'observatory', name: 'Glass Observatory', sub: 'Violet glass and a navy grid' },
   { id: 'dark', name: 'Dusk', sub: 'Warm and dark' },
   { id: 'light', name: 'Daylight', sub: 'Bright panels, dark terminals' },
   { id: 'aurora', name: 'Aurora', sub: 'Green and blue' },
   { id: 'midnight', name: 'Midnight', sub: 'Deep blue' },
 ];
-function curTheme() { const t = S.info && S.info.settings && S.info.settings.theme; return THEMES.some(x => x.id === t) ? t : 'dark'; }
-function applyTheme(id) { document.documentElement.dataset.theme = THEMES.some(x => x.id === id) ? id : 'dark'; }
+function curTheme() { const t = S.info && S.info.settings && S.info.settings.theme; return THEMES.some(x => x.id === t) ? t : 'observatory'; }
+function applyTheme(id) { document.documentElement.dataset.theme = THEMES.some(x => x.id === id) ? id : 'observatory'; }
 function setTheme(id) {
   if (!THEMES.some(x => x.id === id)) return;
   applyTheme(id);
@@ -1364,6 +1424,7 @@ function folderItems(ws) {
     ws ? { label: 'Switch this tab to another folder…', sub: 'Pick a folder; its agents load here', run: () => switchFolder(ws) } : null,
     ws ? { label: 'Show project folder', sub: ws.path, run: () => D.openPath(ws.path) } : null,
     ws ? { label: 'Show agents folder', sub: ws.agentsDir, run: () => D.openPath(ws.agentsDir) } : null,
+    ws ? { label: 'Delete project folder…', sub: 'Move this folder to the Recycle Bin', run: () => deleteProjectFolder(ws) } : null,
     ws ? { sep: true } : null,
     { label: 'Open another project folder…', k: 'Ctrl+O', run: openProjectFlow },
     recent.length ? { head: 'Recent' } : null,
@@ -1377,6 +1438,7 @@ function mainMenu(anchor) {
     ...folderItems(ws),
     { sep: true },
     { head: 'Settings' },
+    { label: 'Self-clean project files', sub: ws ? `Recycle unused Game plan art for ${ws.name}` : 'Open a project to clean its unused Game plan art', disabled: !ws, run: () => selfCleanProject(ws) },
     { label: 'Change agents folder…', sub: (S.info && S.info.settings.agentsRoot) || 'Not set', run: async () => { const r = await safely(() => D.pickAgentsRoot()); if (r !== undefined) { S.info.settings.agentsRoot = r; toast('Agents folder: ' + (r || 'not set')); if (!S.active) renderWelcome(); } } },
     { label: 'Change update folder…', sub: (S.info && S.info.updateSource) || '', run: async () => { const r = await safely(() => D.pickUpdateSource()); if (r) { S.info.updateSource = r; toast('Updates from ' + r); const u = await D.checkUpdate().catch(() => null); if (u) showUpdate(u); } } },
     { label: 'Remote view…', sub: S.remote && S.remote.enabled ? 'On' : 'Off', run: remoteModal },
@@ -1479,11 +1541,11 @@ function broadcastModal(ws) {
 
 /* team editor */
 
-function teamModal(ws) {
+function teamModal(ws, agentId) {
   if (!ws.team) return choosePreset(ws);
   const team = JSON.parse(JSON.stringify(ws.team));
   team.mcpServers = team.mcpServers || {};
-  let sel = team.agents[0] ? team.agents[0].id : null;
+  let sel = (team.agents.find(a => a.id === agentId) || team.agents[0])?.id;
   const list = h('div', { class: 'team-list' });
   const form = h('div', { class: 'team-form' });
   const mcpJson = h('textarea', { class: 'textarea mono', rows: 6, spellcheck: false });
@@ -1550,6 +1612,7 @@ function teamModal(ws) {
       ws.team = p.team;
       syncConsoleTiles(ws); renderTiles(ws); fillComposerTargets(ws); loadLaunchers(ws);
       for (const a of ws.team.agents) updateConsoleTile(ws, a.id);
+      if (activeWs() === ws && S.page === 'studio' && S.studioView === 'canvas') drawPage();
       toast('Team saved. Changes apply the next time each agent starts.');
     } }] });
 }

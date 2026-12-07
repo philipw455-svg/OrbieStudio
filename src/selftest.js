@@ -8,9 +8,104 @@ const { execSync } = require('child_process');
 const ROOT = process.env.AGENT_DECK_SELFTEST;
 const out = path.join(ROOT, 'shots');
 const results = [];
-const log = (name, ok, detail) => { results.push({ name, ok, detail }); console.log((ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' :: ' + detail : '')); };
+function log(name, ok, detail) {
+  results.push({ name, ok, detail });
+  fs.appendFileSync(path.join(ROOT, 'selftest.log'), (ok ? 'PASS ' : 'FAIL ') + name + (detail ? ' :: ' + detail : '') + '\n', 'utf8');
+}
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 let settings = null;
+const liveReview = process.env.ORBIE_REVIEW_LIVE_TEST === '1';
+
+async function until(check, message, timeout = 15000) {
+  const end = Date.now() + timeout;
+  do {
+    if (await check()) return;
+    await sleep(350);
+  } while (Date.now() < end);
+  throw new Error(message);
+}
+
+async function runLiveReview(win, ctx) {
+  const js = code => win.webContents.executeJavaScript(code, true);
+  const click = label => js(`[...document.querySelectorAll('button')].find(b => b.textContent === ${JSON.stringify(label)})?.click()`);
+  const button = label => js(`[...document.querySelectorAll('button')].some(b => b.textContent === ${JSON.stringify(label)})`);
+  const project = path.join(ROOT, 'Dev', 'demo-game');
+  const result = path.join(ROOT, 'result.json');
+  const step = (name) => {
+    log(name, true);
+    fs.writeFileSync(result, JSON.stringify(results, null, 2));
+  };
+  try {
+    await new Promise(resolve => win.webContents.once('did-finish-load', resolve));
+    await until(() => js('S.tabs.length === 1'), 'Orby did not open the test project.');
+    await click('Reviews');
+    await until(() => button('New review'), 'Reviews did not load.');
+    await click('New review');
+    await js(`(() => {
+      document.querySelector('.modal input').value = 'Quest gate';
+      document.querySelector('.modal textarea').value = 'Implement a CommonJS function called canOpenGate in quest-gate.js at the project root. Export it directly with module.exports. Its one numeric argument is the number of sigils held. Return a boolean based on the exact minimum in the approved revision notes. Read the handoff and its approved reference before building. Create only quest-gate.js with the Write tool, then report completion. The test runner verifies the threshold, so do not run shell commands.';
+    })()`);
+    await click('Create review');
+    await until(() => button('Generate image'), 'The review form did not create an item.');
+    await click('Generate image');
+    await until(() => button('Generate'), 'The generation dialog did not open.');
+    await js(`document.querySelector('.modal textarea').value = 'Sketch of a gate requiring 2 sigils.'; void 0`);
+    await click('Generate');
+    await until(() => button('Edit image'), 'The fixture generation did not save an image.');
+    await until(() => js('!!document.querySelector(".review-image img")'), 'The generated image did not preview.');
+    step('Renderer creates a review and previews the generated fixture');
+    await click('Edit image');
+    await until(() => button('Generate edit'), 'The edit dialog did not open.');
+    await js(`document.querySelector('.modal textarea').value = 'Final approved rule: the gate opens at a minimum of 7 sigils. Implement that threshold.'; void 0`);
+    await click('Generate edit');
+    await until(() => js('document.querySelector(".review-compare")?.textContent.includes("Revision 2")'), 'The edited version did not appear in comparison.');
+    if (await button('Send to build')) throw new Error('The UI exposed a handoff before approval.');
+    await click('Approve revision');
+    await click('Approve');
+    await until(() => button('Send to build'), 'The approved revision did not unlock handoff.');
+    step('Renderer compares revisions and gates handoff on approval');
+    const key = await js('S.tabs[0].key');
+    await js(`D.start(${JSON.stringify(key)}, 'builder', {})`);
+    const terminal = () => ctx.consoles.get(key + ':builder');
+    let trusted = false;
+    await until(async () => {
+      const current = terminal();
+      if (current?.exitCode !== null) throw new Error('Claude exited: ' + current?.window.slice(-1800));
+      const prompt = (current?.window || '').replace(/\s+/g, '');
+      if (!trusted && prompt.includes('Yes,Itrustthisfolder') && prompt.includes('Entertoconfirm')) {
+        trusted = true;
+        // Only the disposable fixture created by this test is eligible for automatic confirmation.
+        if (prompt.includes('❯No,exit')) {
+          await js(`D.input(${JSON.stringify(key + ':builder')}, '\\x1b[B')`);
+          await sleep(250);
+        }
+        await js(`D.input(${JSON.stringify(key + ':builder')}, '\\r')`);
+      }
+      return current?.hooksSeen || (trusted && /Claude Code|Try "/.test(current?.window || ''));
+    }, 'Claude did not start: ' + (terminal()?.window || '').slice(-1000), 45000);
+    await sleep(1800);
+    await click('Send to build');
+    await click('Send to build in Claude');
+    await until(() => js(`document.querySelector('.review-list')?.textContent.includes('Sent to build')`), 'The renderer did not register the Claude handoff.');
+    step('Approved revision enters a real Claude Code PTY');
+    const file = path.join(project, 'quest-gate.js');
+    await until(() => fs.existsSync(file), 'Claude did not create quest-gate.js.', 120000);
+    await until(() => {
+      try {
+        delete require.cache[file];
+        const canOpenGate = require(file);
+        return canOpenGate(2) === false && canOpenGate(6) === false && canOpenGate(7) === true && canOpenGate(8) === true;
+      } catch (e) { return false; }
+    }, 'Claude’s output did not match the approved rule.');
+    await until(() => ctx.projects.get(key)?.replies.some(reply => reply.agentId === 'builder'), 'Claude did not report completion.', 90000);
+    step('Claude reads the approved revision, implements the 7-sigil gate and reports completion');
+  } catch (error) {
+    const c = [...ctx.consoles.values()].find(console => console.agentId === 'builder');
+    log('live review test', false, error.message + (c ? '\n' + c.window.slice(-2500) : ''));
+    fs.writeFileSync(result, JSON.stringify(results, null, 2));
+  }
+  setTimeout(() => ctx.quit(), 300);
+}
 
 function post(port, p, body) {
   return new Promise((resolve) => {
@@ -24,10 +119,34 @@ function post(port, p, body) {
 }
 
 module.exports = {
-  before(app) {
-    fs.rmSync(ROOT, { recursive: true, force: true });
-    fs.mkdirSync(out, { recursive: true });
+  isolate(app) {
+    fs.mkdirSync(ROOT);
+    fs.mkdirSync(path.join(ROOT, 'userdata'));
     app.setPath('userData', path.join(ROOT, 'userdata'));
+  },
+  reviewImageFixture({ reference }) {
+    if (reference && reference.type !== 'image/png') throw new Error('The edit did not supply the original PNG.');
+    const width = 512;
+    const height = 512;
+    const pixels = Buffer.alloc(width * height * 4);
+    for (let y = 0; y < height; y++) {
+      for (let x = 0; x < width; x++) {
+        const start = (y * width + x) * 4;
+        const gate = x > 154 && x < 358 && y > 102 && y < 462;
+        pixels[start] = gate ? 51 : 90;
+        pixels[start + 1] = gate ? 110 : 74;
+        pixels[start + 2] = gate ? (reference ? 196 : 152) : 61;
+        pixels[start + 3] = 255;
+      }
+    }
+    return require('electron').nativeImage.createFromBitmap(pixels, { width, height }).toPNG();
+  },
+  before(app) {
+    if (!liveReview) {
+      fs.rmSync(ROOT, { recursive: true, force: true });
+      app.setPath('userData', path.join(ROOT, 'userdata'));
+    }
+    fs.mkdirSync(out, { recursive: true });
   },
   prepare({ settings: s0, saveSettings }) {
     settings = s0;
@@ -39,7 +158,9 @@ module.exports = {
     try { execSync('git init -q && git add -A && git -c user.email=t@t -c user.name=t commit -qm init', { cwd: proj, shell: '/bin/bash' }); } catch (e) {}
     const team = {
       name: 'Test crew', projectName: 'Demo Game', projectPath: proj, mcpServers: { roblox_studio: { command: 'cmd.exe', args: ['/c', 'x'] } },
-      agents: [
+      agents: liveReview ? [
+        { id: 'builder', name: 'Claude Builder', role: 'Builds approved game code', command: 'claude', mcp: [], permissionMode: 'acceptEdits', lead: true },
+      ] : [
         { id: 'supervisor', name: 'Supervisor', role: 'Plans and checks', color: '#8B9CFF', command: 'bash --norc', autostart: true },
         { id: 'studio', name: 'Studio builder', role: 'Roblox Studio + Luau', color: '#5EE6C3', command: 'bash --norc', autostart: true },
         { id: 'blender', name: 'Blender modeler', role: 'Custom models', color: '#F07CC8', command: 'bash --norc', autostart: true },
@@ -55,13 +176,14 @@ module.exports = {
     saveSettings();
   },
   async after(win, ctx) {
+    if (liveReview) return runLiveReview(win, ctx);
     const shot = async (name) => { const img = await win.webContents.capturePage(); fs.writeFileSync(path.join(out, name + '.png'), img.toPNG()); };
     const js = (code) => win.webContents.executeJavaScript(code, true);
     win.webContents.on('console-message', (e, lv, msg) => { const level = e.level !== undefined ? e.level : lv; const message = e.message !== undefined ? e.message : msg; if (level === 'error' || level === 'warning' || level >= 2) results.push({ name: 'renderer console', ok: false, detail: String(message) }); });
     try {
       await new Promise(r => win.webContents.once('did-finish-load', r));
       await sleep(2500);
-      log('the app starts on Home', (await js(`S.page`)) === 'home' && (await js(`document.getElementById('page').hidden`)) === false && (await js(`document.querySelectorAll('#navbar .ptabs button').length`)) === 7);
+      log('the app starts on Home', (await js(`S.page`)) === 'home' && (await js(`document.getElementById('page').hidden`)) === false && (await js(`document.querySelectorAll('#navbar .ptabs button').length`)) === 8);
       await sleep(1200); await shot('00_home');
       await js(`goPage('studio')`); await sleep(700);
       log('the Studio tab shows one card for each agent', (await js(`document.querySelectorAll('#page .cv .node').length`)) === 4 && (await js(`document.querySelectorAll('#page .cv .node .av img').length`)) === 4 && (await js(`S.tabs[0].el.hidden`)) === true);
@@ -153,6 +275,12 @@ module.exports = {
       const mcpFile = fs.readdirSync(path.join(ROOT, 'userdata', 'run')).find(f => f.endsWith('.mcp.json'));
       const mcp = JSON.parse(fs.readFileSync(path.join(ROOT, 'userdata', 'run', mcpFile), 'utf8'));
       log('qa mcp = agent_deck + roblox only', Object.keys(mcp.mcpServers).join(',') === 'agent_deck,roblox_studio', Object.keys(mcp.mcpServers).join(','));
+      const gd = path.join(__dirname, 'skills', 'gamedev');
+      const gdMissing = require(path.join(gd, '.claude-plugin', 'plugin.json')).skills.filter(s => !fs.existsSync(path.join(gd, s, 'SKILL.md')));
+      log('gamedev skills bundled', gdMissing.length === 0, gdMissing.join(', '));
+      const qaPlugin = path.join(p.agentsDir, 'skills', 'qa', '.claude-plugin', 'plugin.json');
+      const qaSkills = fs.existsSync(qaPlugin) ? require(qaPlugin).skills : [];
+      log('qa gets its own picked skills + playbook', qaSkills[0] === './bundled/playbook' && qaSkills.includes('./bundled/router') && qaSkills.every(s => fs.existsSync(path.join(path.dirname(qaPlugin), '..', s, 'SKILL.md'))), qaSkills.join(', '));
       // loops
       await js(`[...document.querySelectorAll('.toolbar .btn')].find(b=>b.textContent==='Loops').click()`);
       await sleep(300);
@@ -216,6 +344,13 @@ module.exports = {
       studio.pty.resize(240, 40); await sleep(300);
       const r2 = await js(`window.deck.suggestEdits('${p.key}', { rel: 'README.md', text: '# Demo game\\n\\nA test project with a brighter plaza.\\n', to: 'studio', note: 'brighter' })`);
       log('suggest edits writes a diff + tells the agent', /suggestions/.test(r2.file) && r2.to === 'Studio builder' && p.feed.some(f => f.kind === 'edit') && /\+ A test project with a brighter plaza/.test(fs.readFileSync(r2.file, 'utf8')));
+      // Ask Orbie: the bar offers it, and a team with phases writes PHASES.md
+      log('the message bar offers Ask Orbie', (await js(`[...document.querySelectorAll('.c-to option')].some(o => o.value === '#orbie')`)) === true);
+      const plain = JSON.parse(JSON.stringify(p.team));
+      await js(`window.deck.saveTeam('${p.key}', Object.assign(${JSON.stringify(plain)}, { phases: [{ name: 'Story and art visuals', goal: 'the 12-picture mockup', done: 'owner approves', agents: ['studio'] }, { name: 'First level', goal: 'a playable level', done: 'QA passes', agents: [] }] }))`);
+      const phasesMd = fs.existsSync(path.join(p.path, 'PHASES.md')) ? fs.readFileSync(path.join(p.path, 'PHASES.md'), 'utf8') : '';
+      log('a team with phases writes PHASES.md', /## Phase 1: Story and art visuals/.test(phasesMd) && /Agents: Studio builder/.test(phasesMd) && /## Phase 2: First level/.test(phasesMd), phasesMd.slice(0, 160));
+      await js(`window.deck.saveTeam('${p.key}', ${JSON.stringify(plain)})`);
       // markup: draw on the shared image and send it
       await js(`(()=>{const t=[...document.querySelectorAll('.tile')].find(x=>x.querySelector('.imgv'));t.querySelector('[title^="Mark up"]').click();})()`);
       await sleep(900);
@@ -382,12 +517,18 @@ module.exports = {
       await shot('35_newgame_files');
       await js(`ngGo(2)`); await sleep(300);
       await js(`document.querySelector('#page .quiz .opt').click()`); await sleep(300);
-      log('new game: an answer moves the quiz to question 2', /Question 2 of 12/.test(await js(`document.querySelector('#page .quiz').textContent`)));
+      const q2 = await js(`document.querySelector('#page .quiz').textContent`);
+      log('new game: the Steam answer moves the quiz to the engine question', /Question 2 of 19/.test(q2) && /engine/.test(q2), q2.slice(0, 80));
+      log('new game: a Roblox game gets Roblox questions and no Steam ones', (await js(`(()=>{const k=NG.answers[0];NG.answers[0]='Roblox';const d=ngDone();NG.answers[0]=k;return d.length===15&&d.some(x=>/Robux/.test(x.q))&&!d.some(x=>/Steam/.test(x.q));})()`)) === true);
+      await js(`(()=>{NG.answers[0]='Unity';NG.answers[QUIZ.findIndex(r=>r[0]===ART_Q)]='OpenAI image API (paid)';NG.answers[QUIZ.findIndex(r=>r[0]===BUDGET_Q)]='Up to $100';NG.q=1;drawPage();})()`); await sleep(300);
+      log('new game: a Steam game gets no Roblox questions', (await js(`ngDone().length === 19 && ngEngine() === 'unity' && ngDone().slice(1).every(d => !/roblox|robux/i.test(d.q))`)) === true && !/Roblox/.test(await js(`document.querySelector('#page .quiz .qtext').textContent`)));
       await shot('36_newgame_quiz');
-      await js(`ngFinish(S.tabs[0], QUIZ.map(([q], i) => ({ q, a: NG.answers[i] || '' })))`); await sleep(1300);
+      await js(`ngFinish(S.tabs[0], ngDone())`); await sleep(1300);
       const wf = fs.existsSync(path.join(p.path, 'WORKFLOW.md')) ? fs.readFileSync(path.join(p.path, 'WORKFLOW.md'), 'utf8') : '';
-      log('new game: the workflow file holds the answer and the fixed rules', /Simulator or tycoon/.test(wf) && /Publishing always waits/.test(wf) && (await js(`!!S.tabs[0].board.canvas.kickoff`)) === true && (await js(`!!document.querySelector('#page .kick')`)) === true, wf.slice(0, 120));
-      await shot('37_kickoff');
+      log('new game: the workflow file holds the answer and the fixed rules', /Steam \(PC\), Unity game/.test(wf) && !/Roblox|Robux/.test(wf) && /Publishing always waits/.test(wf), wf.slice(0, 120));
+      log('new game: the art service and the budget reach the workflow', /up to \$100/.test(wf) && /SPEND\.md/.test(wf) && /OPENAI_API_KEY/.test(wf), wf.slice(0, 400));
+      log('new game opens the guided brief', (await js(`S.page === 'gameplan' && document.querySelector('.plan-section h2')?.textContent === 'Brief' && document.querySelectorAll('.plan-steps button:disabled').length === 3`)) === true);
+      await shot('37_game_plan');
       await js(`(()=>{S.page='approval';paintPage();})()`); await sleep(900);
       log('mockup approval shows 12 picture places', (await js(`document.querySelectorAll('#page .shot').length`)) === 12);
       await shot('38_approval');
